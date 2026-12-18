@@ -1,0 +1,2018 @@
+"""
+Бот для Telegram Business (режим "Автоматизация чатов").
+Присылает владельцу:
+  - исходный текст, если собеседник отредактировал сообщение
+  - копию сообщения (включая медиа), если собеседник его удалил
+Обычные фото/видео/голосовые/кружки сразу не пересылаются — только
+сохраняются на случай последующего редактирования или удаления.
+Если в любом сообщении боту есть ссылка на Instagram, TikTok, YouTube,
+YouTube Shorts, Pinterest, Threads, Twitter/X или VK, бот скачивает и
+присылает медиа.
+Если в личном сообщении боту есть ссылка, но она не поддерживается,
+бот присылает список поддерживаемых платформ.
+
+Команды:
+  /help             — список всех команд (доступна всем)
+
+Команды только для владельца (того, кто подключил бота через
+"Телеграм для бизнеса"):
+  /contacts         — список собеседников, от которых есть сохранённые
+                      сообщения, с их ID чата
+  /history <ID>     — присылает весь сохранённый текст и медиа из
+                      указанного чата прямо в переписку с ботом
+  /search <слово>   — поиск по всей сохранённой истории сразу во всех чатах
+  /stats [ID]       — статистика по собеседникам: сколько сообщений,
+                      правок и удалений. Без ID — по всем чатам сразу,
+                      с ID — только по одному чату (ID из /contacts)
+  /mp3 <ссылка>     — скачивает музыку (YouTube, YouTube Music,
+                      SoundCloud, Spotify) и присылает как аудио.
+                      Для Spotify ищет тот же трек на YouTube по
+                      названию, так как сам Spotify защищён от скачивания.
+                      Требует ffmpeg: pkg install ffmpeg
+
+Установка:  pip install "aiogram>=3.7" "yt-dlp>=2024.1.1"
+Запуск:     BOT_TOKEN=123:ABC python spy_bot.py
+"""
+import asyncio
+import html
+import logging
+import csv
+import os
+import re
+import shutil
+import subprocess
+import sqlite3
+import tempfile
+import io
+import time
+
+import aiohttp
+from aiogram import Bot, Dispatcher, F
+from aiogram.dispatcher.middlewares.base import BaseMiddleware
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    BusinessConnection,
+    BusinessMessagesDeleted,
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+from yt_dlp import YoutubeDL
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def clean_error(e: Exception) -> str:
+    """Убирает ANSI-коды цвета и обрезает длинный текст ошибки yt-dlp."""
+    text = ANSI_RE.sub("", str(e)).strip()
+    return text if len(text) <= 300 else text[:300] + "…"
+
+
+INSTAGRAM_RE = re.compile(
+    r"https?://(?:www\.)?instagram\.com/\S+", re.IGNORECASE
+)
+TIKTOK_RE = re.compile(
+    r"https?://(?:www\.|vm\.|vt\.)?tiktok\.com/\S+", re.IGNORECASE
+)
+YOUTUBE_RE = re.compile(
+    r"https?://(?:www\.)?(?:youtube\.com/(?:watch\?\S*v=|shorts/)\S+|youtu\.be/\S+)",
+    re.IGNORECASE,
+)
+PINTEREST_RE = re.compile(
+    r"https?://(?:www\.|[a-z]{2}\.)?pinterest\.\w+/\S+|https?://pin\.it/\S+",
+    re.IGNORECASE,
+)
+THREADS_RE = re.compile(
+    r"https?://(?:www\.)?threads\.(?:net|com)/\S+", re.IGNORECASE
+)
+TWITTER_RE = re.compile(
+    r"https?://(?:www\.|mobile\.)?(?:twitter|x)\.com/\S+", re.IGNORECASE
+)
+VK_RE = re.compile(
+    r"https?://(?:www\.|m\.)?(?:vk\.com|vkvideo\.ru)/\S+", re.IGNORECASE
+)
+# Любая из поддерживаемых ссылок, в порядке проверки
+SOCIAL_RE = re.compile(
+    "|".join(
+        p.pattern
+        for p in (
+            INSTAGRAM_RE, TIKTOK_RE, YOUTUBE_RE, PINTEREST_RE, THREADS_RE,
+            TWITTER_RE, VK_RE,
+        )
+    ),
+    re.IGNORECASE,
+)
+# Любая ссылка вообще — чтобы отличить "неподдерживаемую" от "не ссылка"
+ANY_LINK_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
+# --- Музыка (команда /mp3) ---
+YTMUSIC_RE = re.compile(r"https?://music\.youtube\.com/\S+", re.IGNORECASE)
+SOUNDCLOUD_RE = re.compile(
+    r"https?://(?:www\.|m\.|on\.)?soundcloud\.com/\S+", re.IGNORECASE
+)
+SPOTIFY_RE = re.compile(r"https?://open\.spotify\.com/\S+", re.IGNORECASE)
+# Ссылки, которые yt-dlp может скачать как аудио напрямую (без поиска по названию)
+DIRECT_AUDIO_RE = re.compile(
+    "|".join(p.pattern for p in (YOUTUBE_RE, YTMUSIC_RE, SOUNDCLOUD_RE)),
+    re.IGNORECASE,
+)
+
+# YouTube-видео бывают очень длинными/тяжёлыми — ограничиваем качество,
+# чтобы уложиться в лимит Telegram на размер файла.
+MAX_DOWNLOAD_BYTES = 48 * 1024 * 1024  # запас до лимита отправки Telegram
+YOUTUBE_FORMAT = "best[filesize<48M][height<=720]/best[height<=720]/best"
+
+
+def _extract_meta(info: dict) -> dict:
+    """Достаёт ник автора и описание из info-словаря yt-dlp."""
+    return {
+        "author": info.get("uploader") or info.get("channel") or info.get("uploader_id") or "",
+        "description": (info.get("description") or "").strip(),
+    }
+
+
+async def download_media(url: str) -> tuple[list[str], dict]:
+    """Скачивает медиа по ссылке (Instagram/TikTok/YouTube и др.).
+
+    Возвращает (пути_к_файлам, метаданные), где метаданные — это
+    {"author": ник автора, "description": описание/подпись}.
+    """
+    tmp_dir = tempfile.mkdtemp(prefix="media_")
+    opts = {
+        "outtmpl": os.path.join(tmp_dir, "%(id)s.%(ext)s"),
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,  # не скачиваем длинные плейлисты
+        "max_filesize": MAX_DOWNLOAD_BYTES,
+        "socket_timeout": 15,
+        "retries": 2,
+        "fragment_retries": 2,
+        "concurrent_fragment_downloads": 4,
+    }
+    if YOUTUBE_RE.search(url):
+        opts["format"] = YOUTUBE_FORMAT
+        opts["noplaylist"] = True
+    else:
+        opts["noplaylist"] = False  # карусели Instagram скачиваются целиком
+
+    loop = asyncio.get_event_loop()
+
+    def _run():
+        with YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if "entries" in info:
+                files = [ydl.prepare_filename(e) for e in info["entries"]]
+                # Для карусели берём метаданные из первого элемента или общие
+                meta = _extract_meta(info["entries"][0] if info["entries"] else info)
+                if not meta["author"]:
+                    meta["author"] = info.get("uploader") or info.get("uploader_id") or ""
+            else:
+                files = [ydl.prepare_filename(info)]
+                meta = _extract_meta(info)
+            return files, meta
+
+    global ACTIVE_DOWNLOADS
+    ACTIVE_DOWNLOADS += 1
+    try:
+        files, meta = await loop.run_in_executor(None, _run)
+        for file_path in files:
+            if os.path.getsize(file_path) > MAX_DOWNLOAD_BYTES:
+                raise ValueError("FILE_TOO_LARGE")
+        return files, meta
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+    finally:
+        ACTIVE_DOWNLOADS = max(0, ACTIVE_DOWNLOADS - 1)
+
+
+async def spotify_track_title(url: str) -> str:
+    """Достаёт название трека и исполнителя со страницы Spotify через
+    публичный oEmbed-эндпоинт (без входа в аккаунт, только по ссылке).
+    Spotify сам защищён и не отдаёт аудио — поэтому дальше мы ищем
+    тот же трек на YouTube по этому названию.
+    """
+    oembed_url = f"https://open.spotify.com/oembed?url={url}"
+    async with aiohttp.ClientSession() as session:
+        async with session.get(oembed_url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+            resp.raise_for_status()
+            data = await resp.json()
+    return data.get("title", "")
+
+
+async def download_audio(query_or_url: str) -> tuple[str, dict]:
+    """Скачивает аудио (YouTube/YouTube Music/SoundCloud, либо поисковый
+    запрос вида 'ytsearch1:название трека' — для случая Spotify).
+    Возвращает (путь_к_mp3, {"title": ..., "author": ...}).
+    Требует установленный ffmpeg (pkg install ffmpeg), иначе конвертация
+    в mp3 не сработает.
+    """
+    tmp_dir = tempfile.mkdtemp(prefix="audio_")
+    opts = {
+        "outtmpl": os.path.join(tmp_dir, "%(id)s.%(ext)s"),
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "max_filesize": MAX_DOWNLOAD_BYTES,
+        "socket_timeout": 15,
+        "retries": 2,
+        "format": "bestaudio[filesize<48M]/bestaudio/best",
+        "postprocessors": [{
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": "mp3",
+            "preferredquality": "192",
+        }],
+    }
+    loop = asyncio.get_event_loop()
+
+    def _run():
+        with YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(query_or_url, download=True)
+            if "entries" in info:  # поисковый запрос возвращает список из 1
+                info = info["entries"][0]
+            base = ydl.prepare_filename(info)
+            mp3_path = os.path.splitext(base)[0] + ".mp3"
+            meta = {
+                "title": info.get("title") or "",
+                "author": info.get("uploader") or info.get("artist") or info.get("channel") or "",
+            }
+            return mp3_path, meta
+
+    global ACTIVE_DOWNLOADS
+    ACTIVE_DOWNLOADS += 1
+    try:
+        return await loop.run_in_executor(None, _run)
+    finally:
+        ACTIVE_DOWNLOADS = max(0, ACTIVE_DOWNLOADS - 1)
+
+
+ACTIVE_DOWNLOADS = 0
+STARTED_AT = time.monotonic()
+ALERT_COOLDOWN = {}
+
+TOKEN = os.environ["BOT_TOKEN"]
+# Если задан OWNER_ID — /contacts и /history работают строго для этого
+# Telegram ID, даже если бота подключат с другого аккаунта. Если не задан —
+# работает прежняя проверка (любой, кто подключил бота через business-режим).
+OWNER_ID = int(os.environ["OWNER_ID"]) if os.environ.get("OWNER_ID") else None
+bot = Bot(TOKEN)
+dp = Dispatcher()
+
+db = sqlite3.connect("messages.db")
+db.execute(
+    """CREATE TABLE IF NOT EXISTS msgs (
+        conn_id TEXT, chat_id INTEGER, msg_id INTEGER,
+        sender TEXT, text TEXT, mtype TEXT, file_id TEXT,
+        PRIMARY KEY (conn_id, chat_id, msg_id))"""
+)
+db.execute(
+    "CREATE TABLE IF NOT EXISTS owners (conn_id TEXT PRIMARY KEY, owner_id INTEGER, owner_chat INTEGER)"
+)
+db.execute(
+    "CREATE TABLE IF NOT EXISTS users (chat_id INTEGER PRIMARY KEY, lang TEXT)"
+)
+db.execute(
+    """CREATE TABLE IF NOT EXISTS events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conn_id TEXT, chat_id INTEGER, sender TEXT, event_type TEXT, ts INTEGER
+    )"""
+)
+
+db.execute("CREATE TABLE IF NOT EXISTS bot_settings (owner_id INTEGER, key TEXT, value TEXT, PRIMARY KEY(owner_id,key))")
+# Дополнительная CRM, аналитика и аудит.
+db.execute("""CREATE TABLE IF NOT EXISTS admin_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, admin_id INTEGER, action TEXT,
+    target_id INTEGER, details TEXT, ts INTEGER
+)""")
+db.execute("""CREATE TABLE IF NOT EXISTS service_stats (
+    service TEXT PRIMARY KEY, requests INTEGER NOT NULL DEFAULT 0,
+    successes INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0
+)""")
+db.execute("""CREATE TABLE IF NOT EXISTS bot_errors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, details TEXT, ts INTEGER
+)""")
+# Добавляем поля к существующим таблицам без потери старой базы.
+def ensure_column(table, column, definition):
+    cols = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
+    if column not in cols:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+# Индивидуальные права пользователей и дневные лимиты скачиваний.
+db.execute("""CREATE TABLE IF NOT EXISTS user_limits (
+    user_id INTEGER PRIMARY KEY,
+    plan TEXT NOT NULL DEFAULT 'Unlimited',
+    daily_limit INTEGER NOT NULL DEFAULT -1,
+    blocked INTEGER NOT NULL DEFAULT 0,
+    allow_mp3 INTEGER NOT NULL DEFAULT 1
+)""")
+db.execute("""CREATE TABLE IF NOT EXISTS user_usage (
+    user_id INTEGER NOT NULL,
+    day TEXT NOT NULL,
+    downloads INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(user_id, day)
+)""")
+db.execute("""CREATE TABLE IF NOT EXISTS user_profiles (
+    user_id INTEGER PRIMARY KEY,
+    first_name TEXT NOT NULL DEFAULT '',
+    username TEXT NOT NULL DEFAULT '',
+    registered_at INTEGER NOT NULL
+)""")
+# Migration: replace the previous default Free/5 with Unlimited/-1.
+db.execute(
+    "UPDATE user_limits SET plan='Unlimited', daily_limit=-1 "
+    "WHERE plan='Free' AND daily_limit=5"
+)
+db.commit()
+
+# Apply migrations only after the base tables have been created.
+ensure_column("user_profiles", "last_active_at", "INTEGER NOT NULL DEFAULT 0")
+ensure_column("user_limits", "subscription_until", "INTEGER")
+ensure_column("msgs", "sender_id", "INTEGER")
+ensure_column("msgs", "created_at", "INTEGER")
+db.execute("""CREATE TABLE IF NOT EXISTS download_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, service TEXT,
+    created_at INTEGER NOT NULL, success INTEGER NOT NULL DEFAULT 1
+)""")
+db.commit()
+
+
+
+# Антиспам: максимум 8 сообщений за 10 секунд на пользователя.
+_SPAM_WINDOW = 10
+_SPAM_MAX = 8
+_SPAM_BUCKETS = {}
+
+class SpamProtectionMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        user = getattr(event, "from_user", None)
+        if setting("spam_protection", True) and user and not is_owner(user.id):
+            now = time.monotonic()
+            bucket = _SPAM_BUCKETS.setdefault(user.id, [])
+            bucket[:] = [stamp for stamp in bucket if now - stamp < _SPAM_WINDOW]
+            if len(bucket) >= _SPAM_MAX:
+                try:
+                    await event.answer("⏳ Слишком много запросов. Подождите немного.")
+                except Exception:
+                    pass
+                return None
+            bucket.append(now)
+        return await handler(event, data)
+
+dp.message.middleware(SpamProtectionMiddleware())
+
+def audit(action: str, target_id: int | None = None, details: str = ""):
+    db.execute(
+        "INSERT INTO admin_audit(admin_id, action, target_id, details, ts) VALUES (?,?,?,?,?)",
+        (OWNER_ID, action, target_id, details[:1000], int(time.time())),
+    )
+    db.commit()
+
+def record_service(service: str, success: bool):
+    db.execute(
+        """INSERT INTO service_stats(service, requests, successes, failures)
+           VALUES (?,1,?,?)
+           ON CONFLICT(service) DO UPDATE SET
+             requests=requests+1,
+             successes=successes+excluded.successes,
+             failures=failures+excluded.failures""",
+        (service, int(success), int(not success)),
+    )
+    db.commit()
+
+def record_error(source: str, error: Exception | str):
+    db.execute(
+        "INSERT INTO bot_errors(source, details, ts) VALUES (?,?,?)",
+        (source[:100], clean_error(error) if isinstance(error, Exception) else str(error)[:1000],
+         int(time.time())),
+    )
+    db.commit()
+
+def fmt_date(ts):
+    return time.strftime("%d.%m.%Y %H:%M", time.localtime(ts)) if ts else "нет данных"
+
+def find_profile_id(query: str):
+    """Ищет пользователя как в CRM, так и в сохранённых Telegram Business чатах."""
+    query = (query or "").strip()
+    if not query:
+        return None
+    raw = query
+    username = query.lstrip("@").lower()
+
+    if raw.isdigit():
+        uid = int(raw)
+        row = db.execute(
+            """SELECT user_id FROM user_profiles WHERE user_id=?
+               UNION SELECT sender_id FROM msgs WHERE sender_id=?
+               UNION SELECT chat_id FROM msgs WHERE chat_id=?
+               LIMIT 1""", (uid, uid, uid)
+        ).fetchone()
+        return row[0] if row else None
+
+    row = db.execute(
+        """SELECT user_id FROM user_profiles
+           WHERE lower(username)=? OR lower(first_name)=?
+           ORDER BY last_active_at DESC LIMIT 1""",
+        (username, raw.lower()),
+    ).fetchone()
+    if row:
+        return row[0]
+
+    # Если профиль ещё не создан, ищем по имени, сохранённому из Business-чата.
+    row = db.execute(
+        """SELECT COALESCE(sender_id, chat_id) FROM msgs
+           WHERE lower(sender)=? OR lower(sender) LIKE ?
+           ORDER BY created_at DESC LIMIT 1""",
+        (raw.lower(), f"%{raw.lower()}%"),
+    ).fetchone()
+    return row[0] if row and row[0] else None
+
+
+def setting(key: str, default: bool = True) -> bool:
+    if OWNER_ID is None:
+        return default
+    row = db.execute("SELECT value FROM bot_settings WHERE owner_id=? AND key=?", (OWNER_ID, key)).fetchone()
+    return row[0] == "1" if row else default
+
+
+def set_setting(key: str, value: bool):
+    db.execute("INSERT OR REPLACE INTO bot_settings VALUES (?,?,?)", (OWNER_ID, key, "1" if value else "0"))
+    db.commit()
+
+
+def log_event(conn_id: str, chat_id: int, sender: str, event_type: str):
+    """Записывает событие (message/edited/deleted) для статистики /stats."""
+    db.execute(
+        "INSERT INTO events (conn_id, chat_id, sender, event_type, ts) VALUES (?,?,?,?,?)",
+        (conn_id, chat_id, sender, event_type, int(time.time())),
+    )
+    db.commit()
+
+
+def get_lang(chat_id: int) -> str:
+    row = db.execute("SELECT lang FROM users WHERE chat_id=?", (chat_id,)).fetchone()
+    return row[0] if row else "ru"
+
+
+def set_lang(chat_id: int, lang: str):
+    db.execute(
+        "INSERT OR REPLACE INTO users VALUES (?,?)", (chat_id, lang)
+    )
+    db.commit()
+
+
+def extract_media(m: Message):
+    if m.photo:
+        return "photo", m.photo[-1].file_id
+    if m.video:
+        return "video", m.video.file_id
+    if m.voice:
+        return "voice", m.voice.file_id
+    if m.video_note:
+        return "video_note", m.video_note.file_id
+    if m.document:
+        return "document", m.document.file_id
+    if m.audio:
+        return "audio", m.audio.file_id
+    if m.sticker:
+        return "sticker", m.sticker.file_id
+    return None, None
+
+
+def owner_of(conn_id: str):
+    row = db.execute(
+        "SELECT owner_id, owner_chat FROM owners WHERE conn_id=?", (conn_id,)
+    ).fetchone()
+    return row or (None, None)
+
+
+def is_owner(user_id: int) -> bool:
+    """Проверяет, что этот Telegram-пользователь — владелец бота.
+
+    Если задана переменная окружения OWNER_ID — доступ только для неё,
+    строго один конкретный Telegram ID. Это надёжнее: даже если бота
+    подключат через business-режим с другого аккаунта, /contacts и
+    /history останутся доступны только вам.
+    Если OWNER_ID не задан — используется более мягкая проверка: доступ
+    есть у любого, кто хоть раз подключал бота через Telegram для бизнеса.
+    """
+    if OWNER_ID is not None:
+        return user_id == OWNER_ID
+    row = db.execute(
+        "SELECT 1 FROM owners WHERE owner_id=? LIMIT 1", (user_id,)
+    ).fetchone()
+    return row is not None
+
+
+def register_user(user):
+    """Регистрирует пользователя при первом обращении к боту."""
+    if user is None:
+        return
+    db.execute(
+        """INSERT INTO user_profiles(user_id, first_name, username, registered_at, last_active_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(user_id) DO UPDATE SET
+             first_name=excluded.first_name,
+             username=excluded.username,
+             last_active_at=excluded.last_active_at""",
+        (user.id, user.full_name or "", user.username or "", int(time.time()), int(time.time())),
+    )
+    user_limit_row(user.id)
+    db.commit()
+
+
+def user_limit_row(user_id: int):
+    row = db.execute(
+        "SELECT plan, daily_limit, blocked, allow_mp3 FROM user_limits WHERE user_id=?",
+        (user_id,),
+    ).fetchone()
+    if row is None:
+        db.execute(
+            "INSERT OR IGNORE INTO user_limits(user_id, plan, daily_limit, blocked, allow_mp3) VALUES (?, 'Unlimited', -1, 0, 1)",
+            (user_id,),
+        )
+        db.commit()
+        return ("Unlimited", -1, 0, 1)
+    return row
+
+
+def user_access_error(user_id: int, kind: str = "media") -> str | None:
+    plan, daily_limit, blocked, allow_mp3 = user_limit_row(user_id)
+    if OWNER_ID is not None and user_id == OWNER_ID:
+        return None
+    if blocked:
+        return "⛔ Доступ к боту ограничен администратором."
+    expiry = db.execute("SELECT subscription_until FROM user_limits WHERE user_id=?", (user_id,)).fetchone()
+    if expiry and expiry[0] and expiry[0] < int(time.time()):
+        return "⏳ Срок действия вашей подписки истёк. Обратитесь к администратору."
+    if kind == "mp3" and not allow_mp3:
+        return "⛔ Для вашего аккаунта скачивание MP3 отключено."
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    row = db.execute(
+        "SELECT downloads FROM user_usage WHERE user_id=? AND day=?",
+        (user_id, today),
+    ).fetchone()
+    used = row[0] if row else 0
+    if daily_limit >= 0 and used >= daily_limit:
+        return f"⏳ Дневной лимит исчерпан: {used}/{daily_limit}. Попробуйте завтра."
+    return None
+
+
+def record_user_download(user_id: int, delta: int = 1, service: str = "media"):
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    for _ in range(max(1, delta)):
+        db.execute(
+            "INSERT INTO download_history(user_id, service, created_at, success) VALUES (?,?,?,1)",
+            (user_id, service, int(time.time())),
+        )
+    db.execute(
+        """INSERT INTO user_usage(user_id, day, downloads) VALUES (?, ?, ?)
+           ON CONFLICT(user_id, day) DO UPDATE SET downloads=MAX(0, downloads + ?)""",
+        (user_id, today, max(0, delta), delta),
+    )
+    db.commit()
+
+
+async def send_media(chat: int, mtype: str, file_id: str, caption: str):
+    senders = {
+        "photo": bot.send_photo,
+        "video": bot.send_video,
+        "voice": bot.send_voice,
+        "document": bot.send_document,
+        "audio": bot.send_audio,
+    }
+    if mtype in senders:
+        await senders[mtype](chat, file_id, caption=caption)
+    elif mtype == "video_note":
+        await bot.send_video_note(chat, file_id)
+        await bot.send_message(chat, caption)
+    elif mtype == "sticker":
+        await bot.send_sticker(chat, file_id)
+        await bot.send_message(chat, caption)
+
+
+LANG_NAMES = {"ru": "Русский", "uz": "Oʻzbekcha", "en": "English"}
+
+LANG_KEYBOARD = InlineKeyboardMarkup(
+    inline_keyboard=[[
+        InlineKeyboardButton(text=name, callback_data=f"lang:{code}")
+        for code, name in LANG_NAMES.items()
+    ]]
+)
+
+TEXTS = {
+    "choose_lang": {
+        "ru": "Выберите язык:",
+        "uz": "Tilni tanlang:",
+        "en": "Choose your language:",
+    },
+    "welcome": {
+        "ru": (
+            "Добро пожаловать!\n"
+            "🕵️‍♂️ Этот бот создан, чтобы помогать вам в переписке.\n\n"
+            "Возможности бота:\n"
+            "• Моментально пришлёт уведомление, если ваш собеседник изменит или удалит сообщение 🔔\n"
+            "• Скачивает медиа по ссылке из Instagram 📥\n\n"
+            "❓ Подключить бот:\n"
+            '1. Нажмите кнопку "🔌 Подключить"\n'
+            '2. Выберите "Автоматизация чатов" и напишите в поле для ввода: @{username}'
+        ),
+        "uz": (
+            "Xush kelibsiz!\n"
+            "🕵️‍♂️ Ushbu bot sizga yozishmalarda yordam berish uchun yaratilgan.\n\n"
+            "Bot imkoniyatlari:\n"
+            "• Suhbatdoshingiz xabarni tahrirlasa yoki o'chirsa, darhol xabar beradi 🔔\n"
+            "• Instagram havolasi orqali media yuklab beradi 📥\n\n"
+            "❓ Botni ulash:\n"
+            '1. "🔌 Ulash" tugmasini bosing\n'
+            '2. "Chatlarni avtomatlashtirish"ni tanlang va kiriting: @{username}'
+        ),
+        "en": (
+            "Welcome!\n"
+            "🕵️‍♂️ This bot is made to help you in your chats.\n\n"
+            "Bot features:\n"
+            "• Instantly notifies you if the other person edits or deletes a message 🔔\n"
+            "• Downloads media from Instagram links 📥\n\n"
+            "❓ Connect the bot:\n"
+            '1. Tap the "🔌 Connect" button\n'
+            '2. Choose "Chatbots" and enter: @{username}'
+        ),
+    },
+    "lang_set": {
+        "ru": "Язык установлен: Русский",
+        "uz": "Til tanlandi: Oʻzbekcha",
+        "en": "Language set: English",
+    },
+    "connected": {
+        "ru": "✅ Бот подключён к вашему аккаунту.",
+        "uz": "✅ Bot hisobingizga ulandi.",
+        "en": "✅ The bot is connected to your account.",
+    },
+    "reply_media": {
+        "ru": "⏳ Медиа из сообщения, на которое вы ответили",
+        "uz": "⏳ Javob bergan xabaringizdagi media",
+        "en": "⏳ Media from the message you replied to",
+    },
+    "media_from": {
+        "ru": "📥 Медиа от {name}",
+        "uz": "📥 {name} dan media",
+        "en": "📥 Media from {name}",
+    },
+    "edited": {
+        "ru": "{who} изменил(а) сообщение:\n\nСтарое:\n<blockquote>{old}</blockquote>\n\nНовое:\n<blockquote>{new}</blockquote>",
+        "uz": "{who} xabarni tahrirladi:\n\nEski:\n<blockquote>{old}</blockquote>\n\nYangi:\n<blockquote>{new}</blockquote>",
+        "en": "{who} edited a message:\n\nOld:\n<blockquote>{old}</blockquote>\n\nNew:\n<blockquote>{new}</blockquote>",
+    },
+    "no_saved_text": {
+        "ru": "(исходный текст не сохранён)",
+        "uz": "(asl matn saqlanmagan)",
+        "en": "(original text not saved)",
+    },
+    "deleted": {
+        "ru": "🗑 {name} удалил(а) сообщение",
+        "uz": "🗑 {name} xabarni o'chirdi",
+        "en": "🗑 {name} deleted a message",
+    },
+    "insta_downloading": {
+        "ru": "⏳ Скачиваю...",
+        "uz": "⏳ Yuklanmoqda...",
+        "en": "⏳ Downloading...",
+    },
+    "insta_failed": {
+        "ru": "⚠️ Сервер перегружен. Попробуйте скачать видео позже.",
+        "uz": "⚠️ Server band. Iltimos, keyinroq qayta urinib ko'ring.",
+        "en": "⚠️ The server is busy. Please try downloading again later.",
+    },
+    "media_from_contact": {
+        "ru": "📥 {name} прислал(а) ссылку — вот медиа:",
+        "uz": "📥 {name} havola yubordi — mana media:",
+        "en": "📥 {name} sent a link — here's the media:",
+    },
+    "media_meta": {
+        "ru": "👤 Автор: {author}\n📝 {description}",
+        "uz": "👤 Muallif: {author}\n📝 {description}",
+        "en": "👤 Author: {author}\n📝 {description}",
+    },
+    "media_meta_author_only": {
+        "ru": "👤 Автор: {author}",
+        "uz": "👤 Muallif: {author}",
+        "en": "👤 Author: {author}",
+    },
+    "unsupported_link": {
+        "ru": (
+            "⛔️ Эта ссылка не поддерживается ботом.\n\n"
+            "Что поддерживается?\n\n"
+            "Instagram\n"
+            "Фото, видео, карусели, истории и актуальное.\n\n"
+            "TikTok\n"
+            "Видео, фото и карусели.\n\n"
+            "YouTube и YouTube Shorts\n"
+            "Видео.\n\n"
+            "Pinterest\n"
+            "Фото и видео.\n\n"
+            "Threads\n"
+            "Текст, фото, видео, карусели и треды автора.\n\n"
+            "Twitter / X\n"
+            "Фото и видео из твитов.\n\n"
+            "VK\n"
+            "Видео и клипы.\n\n"
+            "⚠️ Истории и актуальное Instagram иногда требуют, чтобы аккаунт "
+            "был публичным — для закрытых профилей скачать не получится."
+        ),
+        "uz": (
+            "⛔️ Ushbu havola bot tomonidan qo'llab-quvvatlanmaydi.\n\n"
+            "Nima qo'llab-quvvatlanadi?\n\n"
+            "Instagram\n"
+            "Foto, video, karusellar, hikoyalar va dolzarblar.\n\n"
+            "TikTok\n"
+            "Video, foto va karusellar.\n\n"
+            "YouTube va YouTube Shorts\n"
+            "Video.\n\n"
+            "Pinterest\n"
+            "Foto va video.\n\n"
+            "Threads\n"
+            "Matn, foto, video, karusellar va muallif treadlari.\n\n"
+            "Twitter / X\n"
+            "Tvitlardagi foto va video.\n\n"
+            "VK\n"
+            "Video va kliplar.\n\n"
+            "⚠️ Instagram hikoyalari va dolzarblari ba'zan akkaunt ochiq "
+            "(public) bo'lishini talab qiladi — yopiq profillar uchun ishlamasligi mumkin."
+        ),
+        "en": (
+            "⛔️ This link isn't supported by the bot.\n\n"
+            "What's supported?\n\n"
+            "Instagram\n"
+            "Photos, videos, carousels, stories and highlights.\n\n"
+            "TikTok\n"
+            "Videos, photos and carousels.\n\n"
+            "YouTube and YouTube Shorts\n"
+            "Videos.\n\n"
+            "Pinterest\n"
+            "Photos and videos.\n\n"
+            "Threads\n"
+            "Text, photos, videos, carousels and author threads.\n\n"
+            "Twitter / X\n"
+            "Photos and videos from tweets.\n\n"
+            "VK\n"
+            "Videos and clips.\n\n"
+            "⚠️ Instagram stories and highlights sometimes require the account "
+            "to be public — private profiles may not work."
+        ),
+    },
+    "not_owner": {
+        "ru": "⛔️ Эта команда доступна только владельцу бота.",
+        "uz": "⛔️ Bu buyruq faqat bot egasi uchun.",
+        "en": "⛔️ This command is only available to the bot owner.",
+    },
+    "no_contacts": {
+        "ru": "Пока нет сохранённых сообщений ни от кого.",
+        "uz": "Hozircha hech kimdan saqlangan xabar yo'q.",
+        "en": "No saved messages from anyone yet.",
+    },
+    "contacts_list": {
+        "ru": "👥 Сохранённые собеседники:\n\n{list}",
+        "uz": "👥 Saqlangan suhbatdoshlar:\n\n{list}",
+        "en": "👥 Saved contacts:\n\n{list}",
+    },
+    "history_usage": {
+        "ru": "Использование: /history <ID чата>\nID можно взять из команды /contacts",
+        "uz": "Foydalanish: /history <chat ID>\nID ni /contacts buyrug'idan oling",
+        "en": "Usage: /history <chat ID>\nGet the ID from /contacts",
+    },
+    "no_history": {
+        "ru": "Для этого чата ничего не сохранено.",
+        "uz": "Bu chat uchun hech narsa saqlanmagan.",
+        "en": "Nothing saved for this chat.",
+    },
+    "history_start": {
+        "ru": "📂 Найдено сообщений: {count}. Присылаю...",
+        "uz": "📂 Topilgan xabarlar: {count}. Yuboryapman...",
+        "en": "📂 Found {count} messages. Sending...",
+    },
+    "search_usage": {
+        "ru": "Использование: /search <слово или фраза>",
+        "uz": "Foydalanish: /search <so'z yoki ibora>",
+        "en": "Usage: /search <word or phrase>",
+    },
+    "no_search_results": {
+        "ru": "Ничего не найдено по запросу «{query}».",
+        "uz": "«{query}» bo'yicha hech narsa topilmadi.",
+        "en": "Nothing found for “{query}”.",
+    },
+    "search_start": {
+        "ru": "🔎 Найдено совпадений: {count} (по запросу «{query}»)",
+        "uz": "🔎 Topilgan moslar: {count} («{query}» bo'yicha)",
+        "en": "🔎 Found {count} matches for “{query}”",
+    },
+    "search_row": {
+        "ru": "👤 {sender} (чат {chat_id})\n{text}",
+        "uz": "👤 {sender} ({chat_id}-chat)\n{text}",
+        "en": "👤 {sender} (chat {chat_id})\n{text}",
+    },
+    "help_text": {
+        "ru": (
+            "🤖 Команды бота\n\n"
+            "/server — состояние сервера (CPU/RAM/диск)\n"
+            "/contacts — список собеседников и их ID чата\n"
+            "/history <ID> — вся сохранённая переписка с этим чатом\n"
+            "/stats [ID] — статистика: сообщения, правки, удаления\n"
+            "/search <слово> — поиск по сохранённой истории\n"
+            "/mp3 <ссылка> — скачать музыку (YouTube/YouTube Music/SoundCloud/Spotify)\n"
+            "/help — этот список\n\n"
+            "📥 Скачивание медиа\n"
+            "Пришлите ссылку на Instagram, TikTok, YouTube, Pinterest, "
+            "Threads, Twitter/X или VK — бот скачает и пришлёт медиа."
+        ),
+        "uz": (
+            "🤖 Bot buyruqlari\n\n"
+            "/server — server holati (CPU/RAM/disk)\n"
+            "/contacts — suhbatdoshlar va ularning chat ID si\n"
+            "/history <ID> — shu chat bilan saqlangan barcha yozishma\n"
+            "/stats [ID] — statistika: xabarlar, tahrirlar, o'chirishlar\n"
+            "/search <so'z> — saqlangan tarix bo'yicha qidiruv\n"
+            "/mp3 <havola> — musiqa yuklab olish (YouTube/YouTube Music/SoundCloud/Spotify)\n"
+            "/help — shu ro'yxat\n\n"
+            "📥 Media yuklab olish\n"
+            "Instagram, TikTok, YouTube, Pinterest, Threads, Twitter/X yoki "
+            "VK havolasini yuboring — bot media yuklab beradi."
+        ),
+        "en": (
+            "🤖 Bot commands\n\n"
+            "/server — server status (CPU/RAM/disk)\n"
+            "/contacts — list of contacts and their chat ID\n"
+            "/history <ID> — all saved messages with that chat\n"
+            "/stats [ID] — stats: messages, edits, deletions\n"
+            "/search <word> — search saved history\n"
+            "/mp3 <link> — download music (YouTube/YouTube Music/SoundCloud/Spotify)\n"
+            "/help — this list\n\n"
+            "📥 Media downloads\n"
+            "Send a link from Instagram, TikTok, YouTube, Pinterest, Threads, "
+            "Twitter/X or VK — the bot will download and send the media."
+        ),
+    },
+    "no_stats": {
+        "ru": "Пока нет данных для статистики.",
+        "uz": "Statistika uchun hali ma'lumot yo'q.",
+        "en": "No data for statistics yet.",
+    },
+    "stats_title": {
+        "ru": "📊 Статистика{scope}\n",
+        "uz": "📊 Statistika{scope}\n",
+        "en": "📊 Statistics{scope}\n",
+    },
+    "stats_scope_chat": {
+        "ru": " (чат {chat_id})",
+        "uz": " ({chat_id}-chat)",
+        "en": " (chat {chat_id})",
+    },
+    "stats_row": {
+        "ru": "\n👤 {sender}\n  💬 сообщений: {messages}\n  ✏️ правок: {edited}\n  🗑 удалений: {deleted}",
+        "uz": "\n👤 {sender}\n  💬 xabarlar: {messages}\n  ✏️ tahrirlar: {edited}\n  🗑 o'chirishlar: {deleted}",
+        "en": "\n👤 {sender}\n  💬 messages: {messages}\n  ✏️ edits: {edited}\n  🗑 deletions: {deleted}",
+    },
+    "mp3_usage": {
+        "ru": "Использование: /mp3 <ссылка>\nПоддерживаются: YouTube, YouTube Music, SoundCloud, Spotify",
+        "uz": "Foydalanish: /mp3 <havola>\nQo'llab-quvvatlanadi: YouTube, YouTube Music, SoundCloud, Spotify",
+        "en": "Usage: /mp3 <link>\nSupported: YouTube, YouTube Music, SoundCloud, Spotify",
+    },
+    "mp3_unsupported": {
+        "ru": "⛔️ Эта ссылка не поддерживается для скачивания музыки.\nПоддерживаются: YouTube, YouTube Music, SoundCloud, Spotify",
+        "uz": "⛔️ Bu havola musiqa yuklab olish uchun mos emas.\nQo'llab-quvvatlanadi: YouTube, YouTube Music, SoundCloud, Spotify",
+        "en": "⛔️ This link isn't supported for music downloads.\nSupported: YouTube, YouTube Music, SoundCloud, Spotify",
+    },
+    "mp3_spotify_not_found": {
+        "ru": "❌ Не удалось определить название трека по ссылке Spotify.",
+        "uz": "❌ Spotify havolasi orqali trek nomini aniqlab bo'lmadi.",
+        "en": "❌ Couldn't resolve the track name from the Spotify link.",
+    },
+}
+
+
+def t(key: str, lang: str) -> str:
+    return TEXTS[key].get(lang, TEXTS[key]["ru"])
+
+
+VIDEO_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".avi")
+
+
+async def send_downloaded_file(target, path: str, caption: str | None):
+    """Отправляет скачанный файл: видео — как видео, фото — как фото.
+
+    Если Telegram не смог обработать файл как фото (IMAGE_PROCESS_FAILED
+    и подобные ошибки — часто бывает для .webp или нестандартных форматов),
+    отправляет его как документ, чтобы файл всё равно дошёл до пользователя.
+    target — это либо Message (тогда используется target.answer_video/answer_photo/answer_document),
+    либо tuple (bot, chat_id) для отправки от имени бота в произвольный чат.
+    """
+    if isinstance(target, Message):
+        send_video = target.answer_video
+        send_photo = target.answer_photo
+        send_document = target.answer_document
+    else:
+        bot_, chat_id = target
+        send_video = lambda file, caption=None: bot_.send_video(chat_id, file, caption=caption)
+        send_photo = lambda file, caption=None: bot_.send_photo(chat_id, file, caption=caption)
+        send_document = lambda file, caption=None: bot_.send_document(chat_id, file, caption=caption)
+
+    if path.lower().endswith(VIDEO_EXTS):
+        await send_video(FSInputFile(path), caption=caption)
+        return
+
+    try:
+        await send_photo(FSInputFile(path), caption=caption)
+    except TelegramBadRequest:
+        # Файл не похож на обычное фото (webp/повреждён/необычный формат) —
+        # присылаем как документ, чтобы не потерять медиа.
+        await send_document(FSInputFile(path), caption=caption)
+
+
+def build_meta_caption(meta: dict, lang: str, prefix: str = "") -> str:
+    """Собирает подпись из префикса + автора + описания, обрезая под лимит Telegram (1024)."""
+    author = meta.get("author") or ""
+    description = meta.get("description") or ""
+    if author and description:
+        meta_text = t("media_meta", lang).format(author=author, description=description)
+    elif author:
+        meta_text = t("media_meta_author_only", lang).format(author=author)
+    else:
+        meta_text = ""
+
+    parts = [p for p in (prefix, meta_text) if p]
+    caption = "\n\n".join(parts)
+    return caption if len(caption) <= 1024 else caption[:1021] + "…"
+
+
+def who(user) -> str:
+    """Форматирует отправителя как 'Имя (@username) [id]'."""
+    name = html.escape(user.full_name)
+    uname = f" (@{html.escape(user.username)})" if user.username else ""
+    return f"{name}{uname} [{user.id}]"
+
+
+@dp.message(CommandStart())
+async def on_start(m: Message):
+    register_user(m.from_user)
+    lang = get_lang(m.chat.id)
+    await m.answer(t("choose_lang", lang), reply_markup=LANG_KEYBOARD)
+
+
+def panel_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👥 Пользователи", callback_data="panel:users"), InlineKeyboardButton(text="🔎 Поиск", callback_data="panel:search")],
+        [InlineKeyboardButton(text="📣 Рассылка", callback_data="panel:broadcast"), InlineKeyboardButton(text="💎 Подписки", callback_data="panel:subscriptions")],
+        [InlineKeyboardButton(text="🚫 Чёрный список", callback_data="panel:blacklist"), InlineKeyboardButton(text="🛡 Антиспам", callback_data="panel:spam")],
+        [InlineKeyboardButton(text="📊 Аналитика", callback_data="panel:analytics"), InlineKeyboardButton(text="🖥 Сервер и ошибки", callback_data="panel:server")],
+        [InlineKeyboardButton(text="🧾 Журнал действий", callback_data="panel:audit")],
+        [InlineKeyboardButton(text="🧩 Функции", callback_data="panel:features"), InlineKeyboardButton(text="💾 Хранилище", callback_data="panel:storage")],
+        [InlineKeyboardButton(text="⚙️ Настройки", callback_data="panel:settings"), InlineKeyboardButton(text="🌐 Язык", callback_data="panel:language")],
+        [InlineKeyboardButton(text="📤 Экспорт истории", callback_data="panel:export")],
+    ])
+
+
+def features_keyboard():
+    names = [("media", "📥 Загрузка медиа"), ("mp3", "🎵 MP3"), ("monitor", "🕵️ Отслеживание правок/удалений"), ("alerts", "🚨 Оповещения сервера")]
+    rows = [[InlineKeyboardButton(text=f"{'🟢' if setting(k) else '⚪'} {name}", callback_data=f"toggle:{k}")] for k,name in names]
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.message(Command("panel"))
+async def on_panel(m: Message):
+    if not is_owner(m.from_user.id):
+        return await m.answer("⛔ Доступ запрещён.")
+    await m.answer("🛠 Панель управления", reply_markup=panel_keyboard())
+
+
+@dp.callback_query(F.data.startswith("panel:"))
+async def panel_action(c: CallbackQuery):
+    if not is_owner(c.from_user.id):
+        return await c.answer("Доступ запрещён", show_alert=True)
+    action = c.data.split(":",1)[1]
+    lang = get_lang(c.message.chat.id)
+    if action == "home":
+        await c.message.edit_text("🛠 Панель управления", reply_markup=panel_keyboard())
+    elif action == "settings":
+        await c.message.edit_text("⚙️ Настройки бота", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🌐 Выбрать язык", callback_data="panel:language")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
+    elif action == "language":
+        await c.message.edit_text("🌐 Выберите язык:", reply_markup=LANG_KEYBOARD)
+    elif action == "features":
+        await c.message.edit_text("🧩 Управление функциями (нажми для переключения):", reply_markup=features_keyboard())
+    elif action == "storage":
+        import os
+        size = os.path.getsize("messages.db") if os.path.exists("messages.db") else 0
+        count = db.execute("SELECT COUNT(*) FROM msgs").fetchone()[0]
+        events = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        await c.message.edit_text(f"💾 Хранилище\nБаза данных: {size/1024/1024:.2f} МБ\nСообщений: {count}\nСобытий: {events}", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🧹 Очистить историю старше 180 дней", callback_data="storage:cleanup")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
+    elif action == "users":
+        rows = db.execute(
+            """SELECT p.user_id, p.first_name, p.username,
+                      COALESCE(l.plan, 'Unlimited'), COALESCE(l.daily_limit, -1),
+                      COALESCE(l.blocked, 0), COALESCE(l.allow_mp3, 1),
+                      COALESCE(u.downloads, 0)
+               FROM user_profiles p
+               LEFT JOIN user_limits l ON l.user_id=p.user_id
+               LEFT JOIN user_usage u ON u.user_id=p.user_id
+                 AND u.day=?
+               ORDER BY p.registered_at DESC LIMIT 30""",
+            (time.strftime("%Y-%m-%d", time.gmtime()),),
+        ).fetchall()
+        lines = [
+            f"{uid} | {html.escape('@' + username if username else (name or 'Без имени'))} | {html.escape(plan)} | "
+            f"{used}/{limit if limit >= 0 else '∞'} | "
+            f"{'БЛОК' if blocked else 'активен'} | MP3: {'да' if mp3 else 'нет'}"
+            for uid, name, username, plan, limit, blocked, mp3, used in rows
+        ]
+        help_text = (
+            "👥 <b>Управление пользователями</b>\n\n"
+            + ("\n".join(lines) if lines else "Пользователей пока нет.")
+            + "\n\n⚙️ <b>Команды администратора</b>\n"
+            "<code>/users</code> — список пользователей\n"
+            "<code>/limit ID ЧИСЛО</code> — дневной лимит\n"
+            "<code>/plan ID free|premium|vip</code> — тариф\n"
+            "<code>/unlimited ID</code> — безлимит\n"
+            "<code>/ban ID</code> — блокировка\n"
+            "<code>/unban ID</code> — разблокировка"
+        )
+        await c.message.edit_text(help_text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🔎 Поиск", callback_data="panel:search"), InlineKeyboardButton(text="🚫 Чёрный список", callback_data="panel:blacklist")],
+                [InlineKeyboardButton(text="💎 Подписки", callback_data="panel:subscriptions")],
+                [InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]
+            ]
+        ))
+    elif action == "search":
+        await c.message.edit_text("🔎 <b>Поиск пользователя</b>\n\n<code>/searchuser имя</code>\n<code>/searchuser @username</code>\n<code>/searchuser 123456789</code>\n\nКарточка: <code>/user ID</code>", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="👥 Пользователи", callback_data="panel:users")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
+    elif action == "broadcast":
+        await c.message.edit_text("📣 <b>Рассылка всем зарегистрированным пользователям</b>\n\nОтправь отдельным сообщением:\n<code>/broadcast Текст сообщения</code>\n\nДоступны только пользователи, которые ранее открывали чат с ботом.", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
+    elif action == "subscriptions":
+        await c.message.edit_text("💎 <b>Управление подписками</b>\n\n<code>/plan ID free 30</code> — Free на 30 дней\n<code>/plan ID premium 30</code> — Premium на 30 дней\n<code>/plan ID vip 30</code> — VIP на 30 дней\n<code>/unlimited ID</code> — безлимит без срока\n<code>/user ID</code> — карточка и срок действия.\nЕсли дни не указаны, тариф назначается без срока.", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔎 Поиск", callback_data="panel:search")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
+    elif action == "blacklist":
+        blocked = db.execute("SELECT l.user_id,COALESCE(p.first_name,''),COALESCE(p.username,'') FROM user_limits l LEFT JOIN user_profiles p ON p.user_id=l.user_id WHERE l.blocked=1 ORDER BY l.user_id LIMIT 30").fetchall()
+        lines=["🚫 <b>Чёрный список</b>",""]
+        buttons=[]
+        for uid,name,username in blocked:
+            label='@'+username if username else (name or 'Без имени')
+            lines.append(f"• {html.escape(label)} — <code>{uid}</code>")
+            buttons.append([InlineKeyboardButton(text=f"Разблокировать {uid}",callback_data=f"blacklist:unban:{uid}")])
+        if not blocked: lines.append("Заблокированных пользователей нет.")
+        buttons += [[InlineKeyboardButton(text="➕ Заблокировать: /ban ID",callback_data="panel:banhelp")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]
+        await c.message.edit_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    elif action == "banhelp":
+        await c.message.edit_text("🚫 Блокировка: <code>/ban USER_ID</code>\nРазблокировка: <code>/unban USER_ID</code>",parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🚫 Чёрный список",callback_data="panel:blacklist")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
+    elif action == "spam":
+        enabled=setting("spam_protection",True)
+        await c.message.edit_text("🛡 <b>Защита от спама</b>\n\nСтатус: <b>"+('Включена' if enabled else 'Выключена')+"</b>\nЛимит: 8 сообщений за 10 секунд.",parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Выключить" if enabled else "Включить",callback_data="spam:toggle")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
+    elif action == "analytics":
+        total=db.execute("SELECT COUNT(*) FROM user_profiles").fetchone()[0]
+        active=db.execute("SELECT COUNT(*) FROM user_profiles WHERE last_active_at>=?",(int(time.time())-86400,)).fetchone()[0]
+        downloads=db.execute("SELECT COUNT(*) FROM download_history WHERE success=1").fetchone()[0]
+        services=db.execute("SELECT service,requests,successes,failures FROM service_stats ORDER BY requests DESC LIMIT 10").fetchall()
+        lines=["📊 <b>Аналитика</b>","",f"Пользователей: <b>{total}</b>",f"Активны за 24 часа: <b>{active}</b>",f"Успешных загрузок: <b>{downloads}</b>","","<b>Популярные сервисы:</b>"]
+        lines += [f"• {html.escape(a)} — {b} запросов, успешно {c}, ошибок {d}" for a,b,c,d in services] or ["Статистика пока пуста."]
+        await c.message.edit_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🖥 Ошибки",callback_data="panel:server")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
+    elif action == "server":
+        count=db.execute("SELECT COUNT(*) FROM bot_errors").fetchone()[0]
+        recent=db.execute("SELECT source,details,ts FROM bot_errors ORDER BY id DESC LIMIT 5").fetchall()
+        lines=["🖥 <b>Сервер и ошибки</b>","",f"Ошибок в журнале: <b>{count}</b>","Полная статистика CPU/RAM/диска: <code>/server</code>","Все ошибки: <code>/errors</code>",""]
+        lines += [f"• {fmt_date(ts)} [{html.escape(source or '')}] {html.escape((details or '')[:160])}" for source,details,ts in recent] or ["Ошибок пока нет."]
+        await c.message.edit_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Обновить",callback_data="panel:server")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
+    elif action == "audit":
+        rows=db.execute("SELECT action,target_id,details,ts FROM admin_audit ORDER BY id DESC LIMIT 15").fetchall()
+        lines=["🧾 <b>Журнал действий администратора</b>",""]
+        lines += [f"• {fmt_date(ts)} — {html.escape(act)} {target or ''} {html.escape(details or '')}" for act,target,details,ts in rows] or ["Записей пока нет."]
+        await c.message.edit_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Обновить",callback_data="panel:audit")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
+    elif action == "export":
+        rows = db.execute("SELECT conn_id,chat_id,msg_id,sender,text,mtype,file_id FROM msgs WHERE conn_id IN (SELECT conn_id FROM owners WHERE owner_id=?) ORDER BY chat_id,msg_id", (c.from_user.id,)).fetchall()
+        buf = io.StringIO(); writer = csv.writer(buf); writer.writerow(["connection_id","chat_id","message_id","sender","text","media_type","telegram_file_id"]); writer.writerows(rows)
+        data = io.BytesIO(buf.getvalue().encode("utf-8-sig")); data.name = "message_history.csv"
+        await bot.send_document(c.message.chat.id, FSInputFile(data, filename="message_history.csv"), caption=f"Экспорт истории: {len(rows)} записей")
+    await c.answer()
+
+
+@dp.callback_query(F.data.startswith("blacklist:unban:"))
+async def panel_blacklist_unban(c: CallbackQuery):
+    if not is_owner(c.from_user.id): return await c.answer("Доступ запрещён",show_alert=True)
+    try: uid=int(c.data.rsplit(":",1)[1])
+    except ValueError: return await c.answer("Неверный ID",show_alert=True)
+    user_limit_row(uid)
+    db.execute("UPDATE user_limits SET blocked=0 WHERE user_id=?",(uid,)); db.commit()
+    audit("unban",uid,"Разблокировка из панели")
+    await c.answer("Пользователь разблокирован")
+    blocked=db.execute("SELECT l.user_id,COALESCE(p.first_name,''),COALESCE(p.username,'') FROM user_limits l LEFT JOIN user_profiles p ON p.user_id=l.user_id WHERE l.blocked=1 ORDER BY l.user_id LIMIT 30").fetchall()
+    lines=["🚫 <b>Чёрный список</b>",""]; buttons=[]
+    for bid,name,username in blocked:
+        label='@'+username if username else (name or 'Без имени')
+        lines.append(f"• {html.escape(label)} — <code>{bid}</code>")
+        buttons.append([InlineKeyboardButton(text=f"Разблокировать {bid}",callback_data=f"blacklist:unban:{bid}")])
+    if not blocked: lines.append("Заблокированных пользователей нет.")
+    buttons.append([InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")])
+    await c.message.edit_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
+@dp.callback_query(F.data == "spam:toggle")
+async def panel_spam_toggle(c: CallbackQuery):
+    if not is_owner(c.from_user.id): return await c.answer("Доступ запрещён",show_alert=True)
+    set_setting("spam_protection",not setting("spam_protection",True))
+    enabled=setting("spam_protection",True)
+    audit("spam_protection",None,"enabled" if enabled else "disabled")
+    await c.answer("Защита включена" if enabled else "Защита выключена")
+    await c.message.edit_text("🛡 <b>Защита от спама</b>\n\nСтатус: <b>"+('Включена' if enabled else 'Выключена')+"</b>\nЛимит: 8 сообщений за 10 секунд.",parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Выключить" if enabled else "Включить",callback_data="spam:toggle")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
+
+@dp.callback_query(F.data.startswith("toggle:"))
+async def toggle_feature(c: CallbackQuery):
+    if not is_owner(c.from_user.id):
+        return await c.answer("Доступ запрещён", show_alert=True)
+    key = c.data.split(":",1)[1]
+    if key not in {"media","mp3","monitor","alerts"}:
+        return await c.answer()
+    set_setting(key, not setting(key))
+    await c.message.edit_reply_markup(reply_markup=features_keyboard())
+    await c.answer("Настройка сохранена")
+
+
+@dp.callback_query(F.data == "storage:cleanup")
+async def storage_cleanup(c: CallbackQuery):
+    if not is_owner(c.from_user.id):
+        return await c.answer("Доступ запрещён", show_alert=True)
+    cutoff = int(time.time()) - 180*86400
+    # Сначала очищаем старые события; историю сообщений без даты не удаляем автоматически.
+    cur = db.execute("DELETE FROM events WHERE ts < ?", (cutoff,)); db.commit()
+    await c.message.edit_text(f"🧹 Удалено старых событий: {cur.rowcount}. История сообщений сохранена.", reply_markup=panel_keyboard())
+    await c.answer()
+
+
+@dp.message(Command("help"))
+async def on_help(m: Message):
+    lang = get_lang(m.chat.id)
+    await m.answer(t("help_text", lang))
+
+
+@dp.callback_query(F.data.startswith("lang:"))
+async def on_lang_chosen(c: CallbackQuery):
+    lang = c.data.split(":", 1)[1]
+    set_lang(c.message.chat.id, lang)
+    me = await bot.get_me()
+    await c.message.edit_text(t("lang_set", lang))
+    await c.message.answer(t("welcome", lang).format(username=me.username))
+    await c.answer()
+
+
+def format_uptime(seconds: float) -> str:
+    total = int(seconds)
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, _ = divmod(rem, 60)
+    return f"{days} дн. {hours} ч. {minutes} мин."
+
+
+def _read_android_cpu_percent() -> float:
+    # Android/Termux may hide /proc/stat and /proc/loadavg.
+    # The `top` command is available in the user's Termux environment.
+    output = subprocess.check_output(
+        ["top", "-b", "-n", "1"],
+        text=True,
+        stderr=subprocess.DEVNULL,
+        timeout=5,
+    )
+    for line in output.splitlines():
+        if "%cpu" not in line.lower() or "%idle" not in line.lower():
+            continue
+        cpu_match = re.search(r"([\d.]+)\s*%cpu", line, re.IGNORECASE)
+        idle_match = re.search(r"([\d.]+)\s*%idle", line, re.IGNORECASE)
+        if cpu_match and idle_match:
+            total = float(cpu_match.group(1))
+            idle = float(idle_match.group(1))
+            if total > 0:
+                return max(0.0, min(100.0, (total - idle) / total * 100.0))
+    raise RuntimeError("Не удалось прочитать загрузку CPU из команды top")
+
+
+def _read_linux_stats() -> dict:
+    cpu = _read_android_cpu_percent()
+
+    # RAM: /proc/meminfo доступен в данном окружении Termux.
+    meminfo = {}
+    with open("/proc/meminfo", "r", encoding="utf-8") as f:
+        for line in f:
+            if ":" not in line:
+                continue
+            key, value = line.split(":", 1)
+            match = re.search(r"\d+", value)
+            if match:
+                meminfo[key] = int(match.group()) * 1024
+    ram_total = meminfo.get("MemTotal", 0)
+    ram_available = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
+    ram_used = max(0, ram_total - ram_available)
+    ram_percent = (ram_used / ram_total * 100) if ram_total else 0.0
+
+    # Disk space available to the Termux app.
+    disk = shutil.disk_usage(os.path.expanduser("~"))
+    return {
+        "cpu": cpu,
+        "ram_used": ram_used,
+        "ram_total": ram_total,
+        "ram_percent": ram_percent,
+        "disk_used": disk.used,
+        "disk_total": disk.total,
+        "disk_free": disk.free,
+        "disk_percent": (disk.used / disk.total * 100) if disk.total else 0.0,
+    }
+
+
+async def collect_server_stats() -> dict:
+    return await asyncio.to_thread(_read_linux_stats)
+
+
+def format_bytes(value: int) -> str:
+    units = ("Б", "КБ", "МБ", "ГБ", "ТБ")
+    amount = float(value)
+    for unit in units:
+        if amount < 1024 or unit == units[-1]:
+            return f"{amount:.1f} {unit}"
+        amount /= 1024
+    return f"{amount:.1f} ТБ"
+
+
+@dp.message(Command("server"))
+async def on_server(m: Message):
+    lang = get_lang(m.chat.id)
+    if not is_owner(m.from_user.id):
+        await m.answer(t("not_owner", lang))
+        return
+    try:
+        stats = await collect_server_stats()
+        uptime = format_uptime(time.monotonic() - STARTED_AT)
+        error_count = db.execute("SELECT COUNT(*) FROM bot_errors").fetchone()[0]
+        text = (
+            "🖥 <b>Состояние сервера</b>\n\n"
+            f"⚙️ CPU: <b>{stats['cpu']:.1f}%</b>\n"
+            f"🧠 RAM: <b>{format_bytes(stats['ram_used'])} / "
+            f"{format_bytes(stats['ram_total'])} ({stats['ram_percent']:.1f}%)</b>\n"
+            f"💾 Диск: <b>{format_bytes(stats['disk_used'])} / "
+            f"{format_bytes(stats['disk_total'])} ({stats['disk_percent']:.1f}%)</b>\n"
+            f"📦 Свободно на диске: <b>{format_bytes(stats['disk_free'])}</b>\n"
+            f"📥 Активных загрузок: <b>{ACTIVE_DOWNLOADS}</b>\n"
+            f"⚠️ Ошибок в журнале: <b>{error_count}</b>\n"
+            f"⏱ Бот работает: <b>{uptime}</b>"
+        )
+        await m.answer(text, parse_mode="HTML")
+    except Exception:
+        logging.exception("Не удалось получить статистику сервера")
+        await m.answer("⚠️ Не удалось получить данные сервера. Проверьте, что система поддерживает /proc.")
+
+
+async def server_monitor():
+    while True:
+        try:
+            stats = await collect_server_stats()
+            alerts = []
+            if stats["cpu"] >= 90:
+                alerts.append(("cpu", f"CPU загружен на {stats['cpu']:.1f}%"))
+            if stats["ram_percent"] >= 90:
+                alerts.append(("ram", f"Используется {stats['ram_percent']:.1f}% RAM"))
+            if stats["disk_percent"] >= 90:
+                alerts.append(("disk", f"Занято {stats['disk_percent']:.1f}% диска"))
+
+            # Если задан OWNER_ID, уведомления отправляются только этому владельцу.
+            # Иначе используем владельцев, зарегистрированных в базе данных.
+            if OWNER_ID is not None and setting("alerts"):
+                owners = [(OWNER_ID, OWNER_ID)]
+            else:
+                owners = db.execute(
+                    "SELECT DISTINCT owner_id, owner_chat FROM owners WHERE owner_id IS NOT NULL"
+                ).fetchall()
+            now = time.monotonic()
+            for alert_key, alert_text in alerts:
+                last_sent = ALERT_COOLDOWN.get(alert_key, 0)
+                if now - last_sent < 1800:
+                    continue
+                for owner_id, owner_chat in owners:
+                    target = owner_chat or owner_id
+                    if target:
+                        try:
+                            await bot.send_message(
+                                target,
+                                f"⚠️ <b>Предупреждение сервера</b>\n{alert_text}",
+                                parse_mode="HTML",
+                            )
+                        except Exception:
+                            logging.exception("Не удалось отправить уведомление о нагрузке")
+                ALERT_COOLDOWN[alert_key] = now
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logging.exception("Ошибка фонового мониторинга сервера")
+        await asyncio.sleep(60)
+
+
+@dp.message(Command("contacts"))
+async def on_contacts(m: Message):
+    lang = get_lang(m.chat.id)
+    if not is_owner(m.from_user.id):
+        await m.answer(t("not_owner", lang))
+        return
+    rows = db.execute(
+        "SELECT DISTINCT chat_id, sender FROM msgs WHERE conn_id IN "
+        "(SELECT conn_id FROM owners WHERE owner_id=?)",
+        (m.from_user.id,),
+    ).fetchall()
+    if not rows:
+        await m.answer(t("no_contacts", lang))
+        return
+    lines = "\n".join(f"{html.escape(sender)} — ID: {chat_id}" for chat_id, sender in rows)
+    await m.answer(t("contacts_list", lang).format(list=lines))
+
+
+@dp.message(Command("history"))
+async def on_history(m: Message):
+    lang = get_lang(m.chat.id)
+    if not is_owner(m.from_user.id):
+        await m.answer(t("not_owner", lang))
+        return
+    parts = m.text.split(maxsplit=1)
+    if len(parts) < 2:
+        await m.answer(t("history_usage", lang))
+        return
+    try:
+        target_chat_id = int(parts[1].strip())
+    except ValueError:
+        await m.answer(t("history_usage", lang))
+        return
+
+    rows = db.execute(
+        "SELECT msg_id, sender, text, mtype, file_id FROM msgs "
+        "WHERE chat_id=? AND conn_id IN (SELECT conn_id FROM owners WHERE owner_id=?) "
+        "ORDER BY msg_id",
+        (target_chat_id, m.from_user.id),
+    ).fetchall()
+    if not rows:
+        await m.answer(t("no_history", lang))
+        return
+
+    await m.answer(t("history_start", lang).format(count=len(rows)))
+    for msg_id, sender, text, mtype, file_id in rows:
+        caption = sender
+        if text:
+            caption += f"\n{text}"
+        if mtype and file_id:
+            try:
+                await send_media(m.chat.id, mtype, file_id, caption)
+            except Exception:
+                # file_id мог устареть (Telegram хранит их не вечно) — просто
+                # присылаем текст, чтобы не прерывать выгрузку остальной истории
+                await m.answer(caption)
+        elif text:
+            await m.answer(caption)
+
+
+@dp.message(Command("search"))
+async def on_search(m: Message):
+    lang = get_lang(m.chat.id)
+    if not is_owner(m.from_user.id):
+        await m.answer(t("not_owner", lang))
+        return
+    parts = m.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await m.answer(t("search_usage", lang))
+        return
+    query = parts[1].strip()
+
+    rows = db.execute(
+        "SELECT sender, chat_id, text FROM msgs "
+        "WHERE text LIKE ? AND conn_id IN (SELECT conn_id FROM owners WHERE owner_id=?) "
+        "ORDER BY chat_id, msg_id",
+        (f"%{query}%", m.from_user.id),
+    ).fetchall()
+    if not rows:
+        await m.answer(t("no_search_results", lang).format(query=html.escape(query)))
+        return
+
+    await m.answer(t("search_start", lang).format(count=len(rows), query=html.escape(query)))
+    # Объединяем в сообщения по несколько строк, чтобы не заспамить чат
+    chunk = ""
+    for sender, chat_id, text in rows:
+        row_text = t("search_row", lang).format(
+            sender=html.escape(sender), chat_id=chat_id, text=html.escape(text)
+        )
+        if len(chunk) + len(row_text) > 3500:
+            await m.answer(chunk)
+            chunk = ""
+        chunk += row_text + "\n\n"
+    if chunk:
+        await m.answer(chunk)
+
+
+@dp.message(Command("stats"))
+async def on_stats(m: Message):
+    lang = get_lang(m.chat.id)
+    if not is_owner(m.from_user.id):
+        await m.answer(t("not_owner", lang))
+        return
+
+    parts = m.text.split(maxsplit=1)
+    target_chat_id = None
+    if len(parts) == 2:
+        try:
+            target_chat_id = int(parts[1].strip())
+        except ValueError:
+            target_chat_id = None  # игнорируем мусор в аргументе, показываем по всем чатам
+
+    base_where = "conn_id IN (SELECT conn_id FROM owners WHERE owner_id=?)"
+    params = [m.from_user.id]
+    if target_chat_id is not None:
+        base_where += " AND chat_id=?"
+        params.append(target_chat_id)
+
+    rows = db.execute(
+        f"""SELECT sender,
+                   SUM(CASE WHEN event_type='message' THEN 1 ELSE 0 END) AS messages,
+                   SUM(CASE WHEN event_type='edited' THEN 1 ELSE 0 END) AS edited,
+                   SUM(CASE WHEN event_type='deleted' THEN 1 ELSE 0 END) AS deleted
+            FROM events
+            WHERE {base_where}
+            GROUP BY sender
+            ORDER BY messages DESC""",
+        params,
+    ).fetchall()
+
+    if not rows:
+        await m.answer(t("no_stats", lang))
+        return
+
+    scope = t("stats_scope_chat", lang).format(chat_id=target_chat_id) if target_chat_id is not None else ""
+    text = t("stats_title", lang).format(scope=scope)
+    for sender, messages, edited, deleted in rows:
+        text += t("stats_row", lang).format(
+            sender=html.escape(sender), messages=messages, edited=edited, deleted=deleted
+        )
+    await m.answer(text)
+
+
+@dp.message(Command("users"))
+async def admin_users(m: Message):
+    if not is_owner(m.from_user.id):
+        return await m.answer("⛔ Доступ запрещён.")
+
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    rows = db.execute(
+        """SELECT p.user_id, p.first_name, p.username,
+                  COALESCE(l.plan, 'Unlimited'), COALESCE(l.daily_limit, -1),
+                  COALESCE(l.blocked, 0), COALESCE(l.allow_mp3, 1),
+                  COALESCE(u.downloads, 0)
+           FROM user_profiles p
+           LEFT JOIN user_limits l ON l.user_id=p.user_id
+           LEFT JOIN user_usage u ON u.user_id=p.user_id AND u.day=?
+           ORDER BY p.registered_at DESC LIMIT 100""",
+        (today,),
+    ).fetchall()
+
+    if not rows:
+        return await m.answer(
+            "👥 <b>Пользователи</b>\n\n"
+            "Пока никто не зарегистрировался. Пользователь появится после /start.",
+            parse_mode="HTML",
+        )
+
+    lines = ["👥 <b>Пользователи бота</b>", f"Всего в списке: <b>{len(rows)}</b>", ""]
+    for uid, name, username, plan, limit, blocked, mp3, used in rows:
+        display = f"@{html.escape(username)}" if username else html.escape(name or "Без имени")
+        limit_text = "∞" if limit < 0 else str(limit)
+        status = "🔴 Заблокирован" if blocked else "🟢 Активен"
+        lines.extend([
+            f"👤 <b>{display}</b>",
+            f"   <code>ID: {uid}</code>",
+            f"   💎 Тариф: <b>{html.escape(plan)}</b>",
+            f"   📥 Скачивания: <b>{used}/{limit_text}</b> сегодня",
+            f"   🎵 MP3: {'Включён' if mp3 else 'Выключен'}",
+            f"   Статус: {status}",
+            "",
+        ])
+
+    lines.extend([
+        "⚙️ <b>Команды управления</b>",
+        "<code>/plan ID free</code> — Free (5/день)",
+        "<code>/plan ID premium</code> — Premium (50/день)",
+        "<code>/plan ID vip</code> — VIP (200/день)",
+        "<code>/unlimited ID</code> — безлимит",
+        "<code>/limit ID ЧИСЛО</code> — свой лимит",
+        "<code>/ban ID</code> — заблокировать",
+        "<code>/unban ID</code> — разблокировать",
+    ])
+    await m.answer("\n".join(lines), parse_mode="HTML")
+@dp.message(Command("limit"))
+async def admin_limit(m: Message):
+    if not is_owner(m.from_user.id):
+        return await m.answer("⛔ Доступ запрещён.")
+    parts = (m.text or "").split()
+    if len(parts) != 3:
+        return await m.answer("Использование: /limit USER_ID КОЛИЧЕСТВО\nПример: /limit 123456789 10\nДля безлимита: /limit 123456789 -1")
+    try:
+        user_id, amount = int(parts[1]), int(parts[2])
+        if amount < -1:
+            raise ValueError
+    except ValueError:
+        return await m.answer("ID и лимит должны быть числами. Лимит: -1 или больше.")
+    db.execute(
+        """INSERT INTO user_limits(user_id, plan, daily_limit, blocked, allow_mp3)
+           VALUES (?, 'Custom', ?, 0, 1)
+           ON CONFLICT(user_id) DO UPDATE SET plan='Custom', daily_limit=excluded.daily_limit""",
+        (user_id, amount),
+    )
+    db.commit()
+    await m.answer(f"✅ Для {user_id} установлен лимит: {'безлимит' if amount == -1 else str(amount) + ' скачиваний в день'}.")
+
+
+@dp.message(Command("plan"))
+async def admin_plan(m: Message):
+    if not is_owner(m.from_user.id):
+        return await m.answer("⛔ Доступ запрещён.")
+    parts = (m.text or "").split()
+    plans = {"free": ("Free", 5), "premium": ("Premium", 50), "vip": ("VIP", 200)}
+    if len(parts) not in (3, 4) or parts[2].lower() not in plans:
+        return await m.answer("Использование: /plan USER_ID free|premium|vip [ДНЕЙ]")
+    try:
+        user_id = int(parts[1])
+        days = int(parts[3]) if len(parts) == 4 else 0
+        if days < 0:
+            raise ValueError
+    except ValueError:
+        return await m.answer("Неверный Telegram ID.")
+    plan, amount = plans[parts[2].lower()]
+    expiry = int(time.time()) + days * 86400 if days else None
+    db.execute(
+        """INSERT INTO user_limits(user_id, plan, daily_limit, blocked, allow_mp3, subscription_until)
+           VALUES (?, ?, ?, 0, 1, ?)
+           ON CONFLICT(user_id) DO UPDATE SET plan=excluded.plan,
+             daily_limit=excluded.daily_limit, subscription_until=excluded.subscription_until""",
+        (user_id, plan, amount, expiry),
+    )
+    db.commit()
+    audit("set_plan", user_id, f"{plan}; days={days or 'unlimited'}")
+    await m.answer(f"✅ Пользователю {user_id} назначен тариф {plan}: {amount}/день; срок: {days if days else 'без срока'}.")
+
+
+@dp.message(Command("unlimited"))
+async def admin_unlimited(m: Message):
+    if not is_owner(m.from_user.id):
+        return await m.answer("⛔ Доступ запрещён.")
+    parts = (m.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        return await m.answer("Использование: /unlimited USER_ID")
+    user_id = int(parts[1])
+    db.execute(
+        """INSERT INTO user_limits(user_id, plan, daily_limit, blocked, allow_mp3)
+           VALUES (?, 'Unlimited', -1, 0, 1)
+           ON CONFLICT(user_id) DO UPDATE SET plan='Unlimited', daily_limit=-1""",
+        (user_id,),
+    )
+    db.commit()
+    audit("set_unlimited", user_id)
+    await m.answer(f"✅ Для {user_id} установлен безлимитный тариф.")
+
+
+@dp.message(Command("ban"))
+async def admin_ban(m: Message):
+    if not is_owner(m.from_user.id):
+        return await m.answer("⛔ Доступ запрещён.")
+    parts = (m.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        return await m.answer("Использование: /ban USER_ID")
+    user_id = int(parts[1])
+    user_limit_row(user_id)
+    db.execute("UPDATE user_limits SET blocked=1 WHERE user_id=?", (user_id,))
+    db.commit()
+    audit("ban", user_id)
+    await m.answer(f"🚫 Пользователь {user_id} заблокирован.")
+
+
+@dp.message(Command("unban"))
+async def admin_unban(m: Message):
+    if not is_owner(m.from_user.id):
+        return await m.answer("⛔ Доступ запрещён.")
+    parts = (m.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        return await m.answer("Использование: /unban USER_ID")
+    user_id = int(parts[1])
+    user_limit_row(user_id)
+    db.execute("UPDATE user_limits SET blocked=0 WHERE user_id=?", (user_id,))
+    db.commit()
+    audit("unban", user_id)
+    await m.answer(f"✅ Пользователь {user_id} разблокирован.")
+
+
+
+@dp.message(Command("broadcast"))
+async def admin_broadcast(m: Message):
+    if not is_owner(m.from_user.id):
+        return await m.answer("⛔ Доступ запрещён.")
+    text = (m.text or "").partition(" ")[2].strip()
+    if not text:
+        return await m.answer("Использование: /broadcast Текст сообщения")
+    ids = [r[0] for r in db.execute("SELECT user_id FROM user_profiles").fetchall()]
+    sent = failed = 0
+    status = await m.answer(f"📣 Начинаю рассылку: {len(ids)} получателей.")
+    for uid in ids:
+        try:
+            await bot.send_message(uid, text)
+            sent += 1
+        except Exception as e:
+            failed += 1
+            record_error("broadcast", e)
+        await asyncio.sleep(0.05)
+    audit("broadcast", None, f"sent={sent}; failed={failed}")
+    await status.edit_text(f"📣 Рассылка завершена.\n✅ Доставлено: {sent}\n⚠️ Не доставлено: {failed}")
+
+@dp.message(Command("searchuser"))
+async def admin_search_user(m: Message):
+    if not is_owner(m.from_user.id):
+        return await m.answer("⛔ Доступ запрещён.")
+    q = (m.text or "").partition(" ")[2].strip()
+    if not q:
+        return await m.answer("Использование: /searchuser имя | ID | username")
+    uid = find_profile_id(q)
+    if uid:
+        profile = db.execute(
+            "SELECT first_name,username FROM user_profiles WHERE user_id=?", (uid,)
+        ).fetchone()
+        if profile:
+            name, username = profile
+        else:
+            msgrow = db.execute(
+                "SELECT sender FROM msgs WHERE COALESCE(sender_id,chat_id)=? ORDER BY created_at DESC LIMIT 1",
+                (uid,),
+            ).fetchone()
+            name, username = (msgrow[0] if msgrow else "Business-контакт"), ""
+        rows = [(uid, name, username)]
+    else:
+        rows = db.execute(
+            """SELECT user_id, first_name, username FROM user_profiles
+               WHERE lower(username)=lower(?) OR first_name LIKE ?
+               ORDER BY last_active_at DESC LIMIT 20""",
+            (q.lstrip("@"), f"%{q}%"),
+        ).fetchall()
+        if not rows and not q.startswith("@"):
+            rows = db.execute(
+                """SELECT COALESCE(sender_id,chat_id), MAX(sender), ''
+                   FROM msgs WHERE sender LIKE ? GROUP BY COALESCE(sender_id,chat_id)
+                   ORDER BY MAX(created_at) DESC LIMIT 20""",
+                (f"%{q}%",),
+            ).fetchall()
+    if not rows:
+        return await m.answer("Ничего не найдено. Если это username, пользователь должен хотя бы раз написать в Business-чат после обновления бота.")
+    text = ["🔎 <b>Результаты поиска</b>"]
+    for uid, name, username in rows:
+        label = f"@{username}" if username else (name or "Без имени")
+        text.append(f"• <b>{html.escape(label)}</b> — <code>{uid}</code>  /user {uid}")
+    await m.answer("\n".join(text), parse_mode="HTML")
+
+@dp.message(Command("user"))
+async def admin_user_card(m: Message):
+    if not is_owner(m.from_user.id):
+        return await m.answer("⛔ Доступ запрещён.")
+    q = (m.text or "").partition(" ")[2].strip()
+    uid = find_profile_id(q) if q else None
+    if not uid:
+        return await m.answer("Использование: /user ID или /user username")
+    # Восстанавливаем карточку даже для контактов, которые есть только в Business-истории.
+    profile = db.execute(
+        "SELECT first_name,username,registered_at,last_active_at FROM user_profiles WHERE user_id=?",
+        (uid,),
+    ).fetchone()
+    if not profile:
+        msgrow = db.execute(
+            """SELECT sender, MIN(created_at), MAX(created_at)
+               FROM msgs WHERE COALESCE(sender_id,chat_id)=?""", (uid,)
+        ).fetchone()
+        if not msgrow or not msgrow[0]:
+            return await m.answer("Пользователь не найден в CRM и истории Business.")
+        name, first_seen, last_seen = msgrow
+        profile = (name, "", first_seen or 0, last_seen or 0)
+    row = db.execute(
+        """SELECT ?, ?, ?, ?,
+                  COALESCE(l.plan,'Unlimited'),COALESCE(l.daily_limit,-1),
+                  COALESCE(l.blocked,0),l.subscription_until,
+                  COALESCE((SELECT SUM(downloads) FROM user_usage u WHERE u.user_id=?),0)
+           FROM user_limits l WHERE l.user_id=?
+           UNION ALL
+           SELECT ?, ?, ?, ?, 'Unlimited', -1, 0, NULL, 0
+           WHERE NOT EXISTS (SELECT 1 FROM user_limits WHERE user_id=?)
+           LIMIT 1""",
+        (*profile, uid, uid, *profile, uid),
+    ).fetchone()
+    if not row:
+        return await m.answer("Пользователь не найден.")
+    name, username, joined, active, plan, limit, blocked, expiry, downloads = row
+    messages = db.execute("SELECT COUNT(*) FROM msgs WHERE sender_id=? OR chat_id=?", (uid, uid)).fetchone()[0]
+    recent_downloads = db.execute(
+        "SELECT service,created_at FROM download_history WHERE user_id=? ORDER BY id DESC LIMIT 5",
+        (uid,),
+    ).fetchall()
+    label = f"@{username}" if username else name or "Без имени"
+    body = (
+        f"👤 <b>Карточка пользователя</b>\n\n"
+        f"Имя: <b>{html.escape(label)}</b>\nID: <code>{uid}</code>\n"
+        f"Тариф: <b>{html.escape(plan)}</b>\n"
+        f"Лимит: {'∞' if limit < 0 else limit}\n"
+        f"Подписка до: <b>{fmt_date(expiry) if expiry else 'без срока'}</b>\n"
+        f"Статус: {'🔴 Заблокирован' if blocked else '🟢 Активен'}\n"
+        f"Всего скачиваний: <b>{downloads}</b>\n"
+        f"Сообщений в Business-истории: <b>{messages}</b>\n"
+        f"Первое обращение: {fmt_date(joined)}\nПоследняя активность: {fmt_date(active)}\n\n"
+        f"/userhistory {uid} — история"
+    )
+    await m.answer(body, parse_mode="HTML")
+
+@dp.message(Command("userhistory"))
+async def admin_user_history(m: Message):
+    if not is_owner(m.from_user.id):
+        return await m.answer("⛔ Доступ запрещён.")
+    parts = (m.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        return await m.answer("Использование: /userhistory USER_ID")
+    uid = int(parts[1])
+    rows = db.execute(
+        """SELECT sender,text,mtype,created_at FROM msgs
+           WHERE sender_id=? ORDER BY created_at DESC LIMIT 30""", (uid,)
+    ).fetchall()
+    if not rows:
+        return await m.answer("Сохранённой истории этого пользователя пока нет.")
+    lines = [f"🗂 <b>Последние сообщения пользователя {uid}</b>"]
+    for sender, text, mtype, ts in reversed(rows):
+        lines.append(f"• {html.escape(sender or '')}: {html.escape((text or '['+(mtype or 'медиа')+']')[:350])}")
+    await m.answer("\n".join(lines), parse_mode="HTML")
+
+@dp.message(Command("popular"))
+async def admin_popular(m: Message):
+    if not is_owner(m.from_user.id):
+        return await m.answer("⛔ Доступ запрещён.")
+    rows = db.execute("SELECT service,requests,successes,failures FROM service_stats ORDER BY requests DESC").fetchall()
+    if not rows:
+        return await m.answer("Статистика сервисов пока пуста.")
+    lines = ["📊 <b>Популярные сервисы</b>"]
+    for service, requests, successes, failures in rows:
+        lines.append(f"• {html.escape(service)}: {requests} запросов, ✅ {successes}, ❌ {failures}")
+    await m.answer("\n".join(lines), parse_mode="HTML")
+
+@dp.message(Command("errors"))
+async def admin_errors(m: Message):
+    if not is_owner(m.from_user.id):
+        return await m.answer("⛔ Доступ запрещён.")
+    rows = db.execute("SELECT source,details,ts FROM bot_errors ORDER BY id DESC LIMIT 15").fetchall()
+    if not rows:
+        return await m.answer("Ошибок пока нет.")
+    lines = ["⚠️ <b>Последние ошибки</b>"]
+    for source, details, ts in rows:
+        lines.append(f"• {fmt_date(ts)} [{html.escape(source or '')}] {html.escape((details or '')[:250])}")
+    await m.answer("\n".join(lines), parse_mode="HTML")
+
+@dp.message(Command("audit"))
+async def admin_audit_log(m: Message):
+    if not is_owner(m.from_user.id):
+        return await m.answer("⛔ Доступ запрещён.")
+    rows = db.execute("SELECT action,target_id,details,ts FROM admin_audit ORDER BY id DESC LIMIT 20").fetchall()
+    if not rows:
+        return await m.answer("Журнал действий пока пуст.")
+    lines = ["🧾 <b>Журнал администратора</b>"]
+    for action, target, details, ts in rows:
+        lines.append(f"• {fmt_date(ts)} — {html.escape(action)} {target or ''} {html.escape(details or '')}")
+    await m.answer("\n".join(lines), parse_mode="HTML")
+
+@dp.message(Command("mp3"))
+async def on_mp3(m: Message):
+    register_user(m.from_user)
+    if not setting("mp3"):
+        return await m.answer("Функция MP3 отключена владельцем.")
+    access_error = user_access_error(m.from_user.id, "mp3")
+    if access_error:
+        return await m.answer(access_error)
+    lang = get_lang(m.chat.id)
+    parts = m.text.split(maxsplit=1)
+    if len(parts) < 2:
+        await m.answer(t("mp3_usage", lang))
+        return
+    url = parts[1].strip()
+
+    status = await m.answer(t("insta_downloading", lang))
+    try:
+        if SPOTIFY_RE.search(url):
+            title = await spotify_track_title(url)
+            if not title:
+                await status.edit_text(t("mp3_spotify_not_found", lang))
+                return
+            path, meta = await download_audio(f"ytsearch1:{title}")
+        elif DIRECT_AUDIO_RE.search(url):
+            path, meta = await download_audio(url)
+        else:
+            await status.edit_text(t("mp3_unsupported", lang))
+            return
+    except Exception as e:
+        record_service("MP3", False)
+        record_error("mp3", e)
+        await status.edit_text(t("insta_failed", lang).format(error=clean_error(e)))
+        return
+
+    record_service("MP3", True)
+    try:
+        await m.answer_audio(
+            FSInputFile(path),
+            title=meta.get("title") or None,
+            performer=meta.get("author") or None,
+        )
+        if OWNER_ID is None or m.from_user.id != OWNER_ID:
+            record_user_download(m.from_user.id, service="MP3")
+    finally:
+        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+    await status.delete()
+
+
+@dp.message(
+    lambda m: m.text and ANY_LINK_RE.search(m.text) and not SOCIAL_RE.search(m.text)
+)
+async def on_unsupported_link(m: Message):
+    register_user(m.from_user)
+    lang = get_lang(m.chat.id)
+    await m.answer(t("unsupported_link", lang))
+
+
+@dp.message(lambda m: m.text and SOCIAL_RE.search(m.text))
+async def on_social_link(m: Message):
+    register_user(m.from_user)
+    if not setting("media"):
+        return
+    access_error = user_access_error(m.from_user.id, "media")
+    if access_error:
+        return await m.answer(access_error)
+    lang = get_lang(m.chat.id)
+    url = SOCIAL_RE.search(m.text).group(0)
+    status = await m.answer(t("insta_downloading", lang))
+    service = next((name for name, pattern in [
+        ("Instagram", INSTAGRAM_RE), ("TikTok", TIKTOK_RE), ("YouTube", YOUTUBE_RE),
+        ("Pinterest", PINTEREST_RE), ("Threads", THREADS_RE), ("X/Twitter", TWITTER_RE), ("VK", VK_RE)
+    ] if pattern.search(url)), "Other")
+    try:
+        files, meta = await download_media(url)
+        record_service(service, True)
+    except Exception as e:
+        record_service(service, False)
+        record_error("download:" + service, e)
+        await status.edit_text(t("insta_failed", lang).format(error=clean_error(e)))
+        return
+
+    caption = build_meta_caption(meta, lang)
+    for i, path in enumerate(files):
+        try:
+            cap = caption if i == 0 else None
+            await send_downloaded_file(m, path, cap)
+        finally:
+            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+    if OWNER_ID is None or m.from_user.id != OWNER_ID:
+        record_user_download(m.from_user.id, service=service)
+    await status.delete()
+
+
+@dp.business_connection()
+async def on_connection(bc: BusinessConnection):
+    db.execute(
+        "INSERT OR REPLACE INTO owners VALUES (?,?,?)",
+        (bc.id, bc.user.id, bc.user_chat_id),
+    )
+    db.commit()
+    if bc.is_enabled:
+        lang = get_lang(bc.user_chat_id)
+        await bot.send_message(bc.user_chat_id, t("connected", lang))
+
+
+@dp.business_message()
+async def on_message(m: Message):
+    owner_id, owner_chat = owner_of(m.business_connection_id)
+    if owner_id is None:
+        return
+
+    if m.from_user.id == owner_id:
+        # Владелец ответил на сообщение (в т.ч. с таймером) —
+        # забираем медиа из reply_to_message и присылаем в чат с ботом
+        r = m.reply_to_message
+        if r:
+            rtype, rfile = extract_media(r)
+            if rtype:
+                lang = get_lang(owner_chat)
+                await send_media(owner_chat, rtype, rfile, t("reply_media", lang))
+        return  # остальные сообщения владельца не отслеживаем
+
+    # Добавляем собеседника из Telegram Business в список пользователей.
+    register_user(m.from_user)
+
+    mtype, file_id = extract_media(m)
+    text = m.text or m.caption or ""
+    db.execute(
+        """INSERT OR REPLACE INTO msgs
+           (conn_id, chat_id, msg_id, sender, text, mtype, file_id, sender_id, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        (m.business_connection_id, m.chat.id, m.message_id,
+         m.from_user.full_name, text, mtype, file_id, m.from_user.id, int(time.time())),
+    )
+    db.commit()
+    log_event(m.business_connection_id, m.chat.id, m.from_user.full_name, "message")
+    # Медиа больше не пересылается сразу — только сохраняется,
+    # чтобы прислать копию, если сообщение потом отредактируют или удалят.
+
+    # Если собеседник прислал ссылку (Instagram/TikTok/YouTube) — скачиваем
+    # и присылаем медиа владельцу в чат с ботом.
+    match = SOCIAL_RE.search(text) if text and setting("media") else None
+    if match:
+        access_error = user_access_error(m.from_user.id, "media")
+        if access_error:
+            await bot.send_message(owner_chat, f"Пользователь {m.from_user.id}: {access_error}")
+            return
+        lang = get_lang(owner_chat)
+        service = next((name for name, pattern in [
+            ("Instagram", INSTAGRAM_RE), ("TikTok", TIKTOK_RE), ("YouTube", YOUTUBE_RE),
+            ("Pinterest", PINTEREST_RE), ("Threads", THREADS_RE), ("X/Twitter", TWITTER_RE), ("VK", VK_RE)
+        ] if pattern.search(match.group(0))), "Other")
+        try:
+            files, meta = await download_media(match.group(0))
+            record_service(service, True)
+        except Exception as e:
+            record_service(service, False)
+            record_error("business_download:" + service, e)
+            await bot.send_message(owner_chat, t("insta_failed", lang).format(error=clean_error(e)))
+            return
+        prefix = t("media_from_contact", lang).format(name=m.from_user.full_name)
+        caption = build_meta_caption(meta, lang, prefix=prefix)
+        for i, path in enumerate(files):
+            try:
+                await send_downloaded_file((bot, owner_chat), path, caption if i == 0 else None)
+            finally:
+                shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+        if OWNER_ID is None or m.from_user.id != OWNER_ID:
+            record_user_download(m.from_user.id, service=service)
+
+
+@dp.edited_business_message()
+async def on_edit(m: Message):
+    if not setting("monitor"):
+        return
+    owner_id, owner_chat = owner_of(m.business_connection_id)
+    if owner_id is None or m.from_user.id == owner_id:
+        return
+    lang = get_lang(owner_chat)
+    row = db.execute(
+        "SELECT text FROM msgs WHERE conn_id=? AND chat_id=? AND msg_id=?",
+        (m.business_connection_id, m.chat.id, m.message_id),
+    ).fetchone()
+    old_raw = row[0] if row else t("no_saved_text", lang)
+    new_raw = m.text or m.caption or ""
+    old = html.escape(old_raw)
+    new = html.escape(new_raw)
+    await bot.send_message(
+        owner_chat,
+        t("edited", lang).format(who=who(m.from_user), old=old, new=new),
+        parse_mode="HTML",
+    )
+    log_event(m.business_connection_id, m.chat.id, m.from_user.full_name, "edited")
+    db.execute(
+        "UPDATE msgs SET text=? WHERE conn_id=? AND chat_id=? AND msg_id=?",
+        (new_raw, m.business_connection_id, m.chat.id, m.message_id),
+    )
+    db.commit()
+
+
+@dp.deleted_business_messages()
+async def on_delete(d: BusinessMessagesDeleted):
+    if not setting("monitor"):
+        return
+    owner_id, owner_chat = owner_of(d.business_connection_id)
+    if owner_id is None:
+        return
+    for msg_id in d.message_ids:
+        row = db.execute(
+            "SELECT sender, text, mtype, file_id FROM msgs "
+            "WHERE conn_id=? AND chat_id=? AND msg_id=?",
+            (d.business_connection_id, d.chat.id, msg_id),
+        ).fetchone()
+        if not row:
+            continue
+        sender, text, mtype, file_id = row
+        lang = get_lang(owner_chat)
+        caption = (t("deleted", lang).format(name=sender) + f"\n\n{text}").strip()
+        if mtype and file_id:
+            await send_media(owner_chat, mtype, file_id, caption)
+        else:
+            await bot.send_message(owner_chat, caption)
+        log_event(d.business_connection_id, d.chat.id, sender, "deleted")
+
+
+async def main():
+    logging.basicConfig(level=logging.INFO)
+    monitor_task = asyncio.create_task(server_monitor())
+    try:
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+    finally:
+        monitor_task.cancel()
+        await asyncio.gather(monitor_task, return_exceptions=True)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
