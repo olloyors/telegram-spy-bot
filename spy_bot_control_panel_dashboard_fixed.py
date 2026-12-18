@@ -1168,25 +1168,33 @@ def format_uptime(seconds: float) -> str:
 
 
 def _read_android_cpu_percent() -> float:
-    # Android/Termux may hide /proc/stat and /proc/loadavg.
-    # The `top` command is available in the user's Termux environment.
-    output = subprocess.check_output(
-        ["top", "-b", "-n", "1"],
-        text=True,
-        stderr=subprocess.DEVNULL,
-        timeout=5,
-    )
-    for line in output.splitlines():
-        if "%cpu" not in line.lower() or "%idle" not in line.lower():
-            continue
-        cpu_match = re.search(r"([\d.]+)\s*%cpu", line, re.IGNORECASE)
-        idle_match = re.search(r"([\d.]+)\s*%idle", line, re.IGNORECASE)
-        if cpu_match and idle_match:
-            total = float(cpu_match.group(1))
-            idle = float(idle_match.group(1))
-            if total > 0:
-                return max(0.0, min(100.0, (total - idle) / total * 100.0))
-    raise RuntimeError("Не удалось прочитать загрузку CPU из команды top")
+    try:
+        with open("/proc/stat", "r", encoding="utf-8") as f:
+            values = [int(x) for x in f.readline().split()[1:]]
+
+        idle = values[3] + (values[4] if len(values) > 4 else 0)
+        total = sum(values)
+
+        time.sleep(0.1)
+
+        with open("/proc/stat", "r", encoding="utf-8") as f:
+            values2 = [int(x) for x in f.readline().split()[1:]]
+
+        idle2 = values2[3] + (values2[4] if len(values2) > 4 else 0)
+        total2 = sum(values2)
+
+        total_delta = total2 - total
+        idle_delta = idle2 - idle
+
+        if total_delta <= 0:
+            return 0.0
+
+        return max(0.0, min(100.0,
+            (total_delta - idle_delta) / total_delta * 100.0
+        ))
+
+    except (OSError, ValueError, IndexError):
+        return 0.0
 
 
 def _read_linux_stats() -> dict:
