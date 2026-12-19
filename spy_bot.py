@@ -496,6 +496,29 @@ db.execute("""CREATE TABLE IF NOT EXISTS admin_audit (
 db.execute("""CREATE TABLE IF NOT EXISTS bot_admins (
     user_id INTEGER PRIMARY KEY, added_by INTEGER NOT NULL, created_at INTEGER NOT NULL
 )""")
+db.execute("""CREATE TABLE IF NOT EXISTS admin_permissions (
+    user_id INTEGER NOT NULL, permission TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (user_id, permission)
+)""")
+ADMIN_PERMISSION_LABELS = [
+    ("analytics", "📊 Аналитика"),
+    ("audit", "🧾 Журнал"),
+    ("blacklist", "🚫 Чёрный список"),
+    ("broadcast", "📣 Рассылка"),
+    ("export", "📤 Экспорт"),
+    ("features", "🧩 Функции"),
+    ("history", "📁 История"),
+    ("limits", "🎚 Лимиты"),
+    ("panel", "🛠 Панель"),
+    ("search", "🔎 Поиск"),
+    ("server", "🖥 Сервер"),
+    ("settings", "⚙️ Настройки"),
+    ("storage", "💾 Хранилище"),
+    ("subscriptions", "💎 Подписки"),
+    ("users", "👥 Пользователи"),
+    ("antispam", "🛡 Антиспам"),
+]
+db.commit()
 db.execute("""CREATE TABLE IF NOT EXISTS service_stats (
     service TEXT PRIMARY KEY, requests INTEGER NOT NULL DEFAULT 0,
     successes INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0
@@ -1452,11 +1475,14 @@ async def panel_action(c: CallbackQuery):
     lang = get_lang(c.message.chat.id)
     if action == "admins":
         rows = db.execute("SELECT user_id, added_by, created_at FROM bot_admins ORDER BY created_at").fetchall()
-        lines = ["👑 Управление администраторами", ""]
-        lines += [f"• <code>{uid}</code> — добавлен {fmt_date(created)} (добавил {added})" for uid, added, created in rows]
+        lines = ["👑 Управление администраторами", "", "Выберите администратора для настройки прав:"]
+        buttons = [[InlineKeyboardButton(text=f"👤 {uid}", callback_data=f"adminmgr:open:{uid}")] for uid, _, _ in rows]
         if not rows:
             lines.append("Дополнительных администраторов пока нет.")
-        await c.message.edit_text("\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="➕ Выдать права администратора", callback_data="panel:admin_add")],[InlineKeyboardButton(text="🔄 Обновить", callback_data="panel:admins")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
+        buttons += [[InlineKeyboardButton(text="➕ Выдать права администратора", callback_data="panel:admin_add")],
+                    [InlineKeyboardButton(text="🔄 Обновить", callback_data="panel:admins")],
+                    [InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]
+        await c.message.edit_text("\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
     elif action == "admin_add":
         _pending_admin_add.add(c.from_user.id)
         await c.message.answer("Отправьте Telegram ID пользователя, которому нужно выдать права администратора:", reply_markup=ForceReply(selective=True))
@@ -1574,6 +1600,8 @@ async def admin_add_from_button(m: Message):
     if is_owner(uid):
         return await m.answer("Это ID владельца. Его нельзя добавлять как отдельного администратора.")
     cur = db.execute("INSERT OR IGNORE INTO bot_admins(user_id, added_by, created_at) VALUES (?,?,?)", (uid, owner_id, int(time.time())))
+    if cur.rowcount:
+        db.executemany("INSERT OR IGNORE INTO admin_permissions(user_id,permission,enabled) VALUES (?,?,1)", [(uid, key) for key, _ in ADMIN_PERMISSION_LABELS])
     db.commit()
     _pending_admin_add.discard(owner_id)
     if cur.rowcount:
@@ -1605,7 +1633,9 @@ async def add_admin(m: Message):
     uid = int(parts[1])
     if uid <= 0 or is_owner(uid):
         return await m.answer("Этот ID нельзя добавить как отдельного администратора.")
-    db.execute("INSERT OR IGNORE INTO bot_admins(user_id, added_by, created_at) VALUES (?,?,?)", (uid, m.from_user.id, int(time.time())))
+    cur = db.execute("INSERT OR IGNORE INTO bot_admins(user_id, added_by, created_at) VALUES (?,?,?)", (uid, m.from_user.id, int(time.time())))
+    if cur.rowcount:
+        db.executemany("INSERT OR IGNORE INTO admin_permissions(user_id,permission,enabled) VALUES (?,?,1)", [(uid, key) for key, _ in ADMIN_PERMISSION_LABELS])
     db.commit()
     audit("admin_add", uid, f"added_by={m.from_user.id}")
     await m.answer(f"✅ Администратор <code>{uid}</code> добавлен.", parse_mode="HTML")
@@ -1628,6 +1658,56 @@ async def remove_admin(m: Message):
         await m.answer(f"✅ Администратор <code>{uid}</code> удалён.", parse_mode="HTML")
     else:
         await m.answer("Такого администратора в списке нет.")
+
+
+@dp.callback_query(F.data.startswith("adminmgr:"))
+async def admin_manager_callbacks(c: CallbackQuery):
+    if not is_owner(c.from_user.id):
+        return await c.answer("Только владелец может управлять администраторами.", show_alert=True)
+    parts = c.data.split(":")
+    action = parts[1]
+    if action == "open":
+        uid = int(parts[2])
+        if not db.execute("SELECT 1 FROM bot_admins WHERE user_id=?", (uid,)).fetchone():
+            return await c.answer("Администратор не найден.", show_alert=True)
+        rows = db.execute("SELECT permission, enabled FROM admin_permissions WHERE user_id=?", (uid,)).fetchall()
+        current = {key: bool(value) for key, value in rows}
+        buttons = []
+        for key, label in ADMIN_PERMISSION_LABELS:
+            enabled = current.get(key, True)
+            buttons.append([InlineKeyboardButton(text=f"{'🟢' if enabled else '⚪'} {label}", callback_data=f"adminmgr:toggle:{uid}:{key}")])
+        buttons += [[InlineKeyboardButton(text="🗑 Отозвать доступ", callback_data=f"adminmgr:revoke:{uid}")],
+                    [InlineKeyboardButton(text="⬅️ К списку", callback_data="panel:admins")]]
+        await c.message.edit_text(f"🧑‍✈️ Настройка администратора <code>{uid}</code>\n\nНажимай на права, чтобы включать или отключать их.", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+        return await c.answer()
+    if action == "toggle":
+        uid, key = int(parts[2]), parts[3]
+        if key not in {k for k, _ in ADMIN_PERMISSION_LABELS}:
+            return await c.answer("Неизвестное право.", show_alert=True)
+        row = db.execute("SELECT enabled FROM admin_permissions WHERE user_id=? AND permission=?", (uid, key)).fetchone()
+        enabled = not bool(row[0]) if row else False
+        db.execute("INSERT INTO admin_permissions(user_id,permission,enabled) VALUES (?,?,?) ON CONFLICT(user_id,permission) DO UPDATE SET enabled=excluded.enabled", (uid, key, int(enabled)))
+        db.commit()
+        audit("admin_permission", uid, f"{key}={'on' if enabled else 'off'}")
+        await c.answer("Право включено" if enabled else "Право отключено")
+        rows = db.execute("SELECT permission, enabled FROM admin_permissions WHERE user_id=?", (uid,)).fetchall()
+        current = {k: bool(v) for k, v in rows}
+        buttons = [[InlineKeyboardButton(text=f"{'🟢' if current.get(k, True) else '⚪'} {label}", callback_data=f"adminmgr:toggle:{uid}:{k}")] for k, label in ADMIN_PERMISSION_LABELS]
+        buttons += [[InlineKeyboardButton(text="🗑 Отозвать доступ", callback_data=f"adminmgr:revoke:{uid}")],[InlineKeyboardButton(text="⬅️ К списку", callback_data="panel:admins")]]
+        await c.message.edit_text(f"🧑‍✈️ Настройка администратора <code>{uid}</code>\n\nНажимай на права, чтобы включать или отключать их.", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+        return
+    if action == "revoke":
+        uid = int(parts[2])
+        db.execute("DELETE FROM admin_permissions WHERE user_id=?", (uid,))
+        cur = db.execute("DELETE FROM bot_admins WHERE user_id=?", (uid,))
+        db.commit()
+        if cur.rowcount:
+            audit("admin_remove", uid, f"removed_by={c.from_user.id}")
+        await c.answer("Доступ отозван" if cur.rowcount else "Администратор не найден", show_alert=True)
+        rows = db.execute("SELECT user_id FROM bot_admins ORDER BY created_at").fetchall()
+        buttons = [[InlineKeyboardButton(text=f"👤 {r[0]}", callback_data=f"adminmgr:open:{r[0]}")] for r in rows]
+        buttons += [[InlineKeyboardButton(text="➕ Выдать права администратора", callback_data="panel:admin_add")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]
+        await c.message.edit_text("👑 Управление администраторами\n\nВыберите администратора для настройки прав:" if rows else "👑 Управление администраторами\n\nДополнительных администраторов пока нет.", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
 
 @dp.callback_query(F.data.startswith("blacklist:unban:"))
