@@ -78,6 +78,28 @@ COOKIE_CANDIDATES = (
     "cookies.txt",
 )
 
+# Отдельные cookies для Instagram. Файл должен быть в Netscape-формате.
+INSTAGRAM_COOKIE_FILE = os.getenv("INSTAGRAM_COOKIE_FILE", "instagram_cookies.txt")
+INSTAGRAM_COOKIE_CANDIDATES = (
+    INSTAGRAM_COOKIE_FILE,
+    "/data/instagram_cookies.txt",
+    "/data/www.instagram.com_cookies.txt",
+)
+
+
+def _with_platform_cookies(options: dict, url: str) -> dict:
+    """Выбирает отдельный cookie-файл для Instagram или YouTube."""
+    configured = dict(options)
+    candidates = (
+        INSTAGRAM_COOKIE_CANDIDATES if INSTAGRAM_RE.search(url)
+        else COOKIE_CANDIDATES
+    )
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+            configured["cookiefile"] = candidate
+            return configured
+    return _with_local_cookies(configured) if candidates is COOKIE_CANDIDATES else configured
+
 
 def check_local_cookie_file(path: str | None = None) -> tuple[bool, int]:
     """Проверяет наличие и структуру Netscape-файла, не раскрывая его значения."""
@@ -234,7 +256,7 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
             if fmt:
                 attempt_opts["format"] = fmt
             try:
-                with YoutubeDL(_with_local_cookies(attempt_opts)) as ydl:
+                with YoutubeDL(_with_platform_cookies(attempt_opts, url)) as ydl:
                     info = ydl.extract_info(url, download=True)
                     entries = [e for e in info.get("entries", []) if e] if info.get("entries") else [info]
                     files = []
