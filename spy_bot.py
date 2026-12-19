@@ -81,9 +81,9 @@ COOKIE_CANDIDATES = (
 # Отдельные cookies для Instagram. Файл должен быть в Netscape-формате.
 INSTAGRAM_COOKIE_FILE = os.getenv("INSTAGRAM_COOKIE_FILE", "instagram_cookies.txt")
 INSTAGRAM_COOKIE_CANDIDATES = (
-    INSTAGRAM_COOKIE_FILE,
     "/data/instagram_cookies.txt",
     "/data/www.instagram.com_cookies.txt",
+    INSTAGRAM_COOKIE_FILE,
 )
 
 
@@ -136,6 +136,23 @@ def clean_error(e: Exception) -> str:
     """Убирает ANSI-коды цвета и обрезает длинный текст ошибки yt-dlp."""
     text = ANSI_RE.sub("", str(e)).strip()
     return text if len(text) <= 300 else text[:300] + "…"
+
+
+def friendly_download_error(e: Exception, url: str) -> str:
+    """Возвращает понятную причину сбоя, не раскрывая cookies и другие секреты."""
+    raw = str(e).lower()
+    if INSTAGRAM_RE.search(url) and any(
+        marker in raw for marker in (
+            "content is unreachable", "login required", "cookies",
+            "authentication", "private", "not available",
+        )
+    ):
+        return (
+            "Instagram не предоставил доступ к этой публикации. "
+            "Проверьте авторизацию cookies и доступность публикации "
+            "(Story может быть доступна только подписчикам или владельцу)."
+        )
+    return "Не удалось скачать медиа. Попробуйте позже или проверьте ссылку."
 
 
 INSTAGRAM_RE = re.compile(
@@ -2285,7 +2302,7 @@ async def on_mp3(m: Message):
     except Exception as e:
         record_service("MP3", False)
         record_error("mp3", e)
-        await status.edit_text(t("insta_failed", lang).format(error=clean_error(e)))
+        await status.edit_text(friendly_download_error(e, url))
         return
 
     record_service("MP3", True)
