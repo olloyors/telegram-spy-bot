@@ -40,11 +40,11 @@ import csv
 import os
 import re
 import shutil
-import subprocess
 import sqlite3
 import tempfile
 import io
 import time
+import secrets
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F
@@ -120,10 +120,9 @@ DIRECT_AUDIO_RE = re.compile(
     re.IGNORECASE,
 )
 
-# YouTube-видео бывают очень длинными/тяжёлыми — ограничиваем качество,
-# чтобы уложиться в лимит Telegram на размер файла.
-MAX_DOWNLOAD_BYTES = 48 * 1024 * 1024  # запас до лимита отправки Telegram
-YOUTUBE_FORMAT = "best[filesize<48M][height<=720]/best[height<=720]/best"
+# Собственный лимит размера скачивания отключён.
+YOUTUBE_FORMAT = "best[height<=720]/best"
+PENDING_DOWNLOADS = {}  # временные запросы выбора качества в личном чате
 
 
 def _extract_meta(info: dict) -> dict:
@@ -134,7 +133,7 @@ def _extract_meta(info: dict) -> dict:
     }
 
 
-async def download_media(url: str) -> tuple[list[str], dict]:
+async def download_media(url: str, quality_height: int | None = None) -> tuple[list[str], dict]:
     """Скачивает медиа по ссылке (Instagram/TikTok/YouTube и др.).
 
     Возвращает (пути_к_файлам, метаданные), где метаданные — это
@@ -146,14 +145,17 @@ async def download_media(url: str) -> tuple[list[str], dict]:
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,  # не скачиваем длинные плейлисты
-        "max_filesize": MAX_DOWNLOAD_BYTES,
         "socket_timeout": 15,
         "retries": 2,
         "fragment_retries": 2,
         "concurrent_fragment_downloads": 4,
     }
     if YOUTUBE_RE.search(url):
-        opts["format"] = YOUTUBE_FORMAT
+        if quality_height:
+            # Выбираем видео не выше выбранного разрешения и объединяем с аудио.
+            opts["format"] = f"bestvideo[height<={quality_height}]+bestaudio/best[height<={quality_height}]/best"
+        else:
+            opts["format"] = YOUTUBE_FORMAT
         opts["noplaylist"] = True
     else:
         opts["noplaylist"] = False  # карусели Instagram скачиваются целиком
@@ -178,15 +180,36 @@ async def download_media(url: str) -> tuple[list[str], dict]:
     ACTIVE_DOWNLOADS += 1
     try:
         files, meta = await loop.run_in_executor(None, _run)
-        for file_path in files:
-            if os.path.getsize(file_path) > MAX_DOWNLOAD_BYTES:
-                raise ValueError("FILE_TOO_LARGE")
         return files, meta
     except Exception:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
     finally:
         ACTIVE_DOWNLOADS = max(0, ACTIVE_DOWNLOADS - 1)
+
+
+async def available_youtube_qualities(url: str) -> list[int]:
+    """Возвращает реально доступные высоты YouTube-видео без скачивания."""
+    loop = asyncio.get_running_loop()
+    def _probe():
+        opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True}
+        with YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+        heights = {int(f["height"]) for f in info.get("formats", [])
+                   if f.get("height") and f.get("vcodec") != "none"}
+        return sorted((h for h in heights if h <= 2160), reverse=True)
+    return await loop.run_in_executor(None, _probe)
+
+
+def quality_keyboard(key: str, heights: list[int]) -> InlineKeyboardMarkup:
+    rows = []
+    for i in range(0, len(heights), 2):
+        pair = heights[i:i+2]
+        rows.append([InlineKeyboardButton(
+            text=f"{h}p" + (" HD" if h >= 720 else ""),
+            callback_data=f"dlq:{key}:v:{h}") for h in pair])
+    rows.append([InlineKeyboardButton(text="🎵 Только аудио (MP3)", callback_data=f"dlq:{key}:a:0")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def spotify_track_title(url: str) -> str:
@@ -216,10 +239,9 @@ async def download_audio(query_or_url: str) -> tuple[str, dict]:
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "max_filesize": MAX_DOWNLOAD_BYTES,
         "socket_timeout": 15,
         "retries": 2,
-        "format": "bestaudio[filesize<48M]/bestaudio/best",
+        "format": "bestaudio/best",
         "postprocessors": [{
             "key": "FFmpegExtractAudio",
             "preferredcodec": "mp3",
@@ -261,7 +283,10 @@ OWNER_ID = int(os.environ["OWNER_ID"]) if os.environ.get("OWNER_ID") else None
 bot = Bot(TOKEN)
 dp = Dispatcher()
 
-db = sqlite3.connect("messages.db")
+# Railway Volume: use persistent /data when mounted; local fallback otherwise.
+DB_DIR = "/data" if os.path.isdir("/data") and os.access("/data", os.W_OK) else os.getcwd()
+DB_PATH = os.path.join(DB_DIR, "messages.db")
+db = sqlite3.connect(DB_PATH)
 db.execute(
     """CREATE TABLE IF NOT EXISTS msgs (
         conn_id TEXT, chat_id INTEGER, msg_id INTEGER,
@@ -318,7 +343,18 @@ db.execute("""CREATE TABLE IF NOT EXISTS user_profiles (
     user_id INTEGER PRIMARY KEY,
     first_name TEXT NOT NULL DEFAULT '',
     username TEXT NOT NULL DEFAULT '',
-    registered_at INTEGER NOT NULL
+    registered_at INTEGER NOT NULL,
+    started INTEGER NOT NULL DEFAULT 0
+)""")
+# Контакты из Telegram Business хранятся отдельно и никогда не считаются
+# пользователями бота, пока сами не нажмут /start.
+db.execute("""CREATE TABLE IF NOT EXISTS business_contacts (
+    user_id INTEGER PRIMARY KEY,
+    first_name TEXT NOT NULL DEFAULT '',
+    username TEXT NOT NULL DEFAULT '',
+    first_seen_at INTEGER NOT NULL DEFAULT 0,
+    last_seen_at INTEGER NOT NULL DEFAULT 0,
+    message_count INTEGER NOT NULL DEFAULT 0
 )""")
 # Migration: replace the previous default Free/5 with Unlimited/-1.
 db.execute(
@@ -329,9 +365,23 @@ db.commit()
 
 # Apply migrations only after the base tables have been created.
 ensure_column("user_profiles", "last_active_at", "INTEGER NOT NULL DEFAULT 0")
+ensure_column("user_profiles", "started", "INTEGER NOT NULL DEFAULT 0")
+# Сохраняем в списке прежних пользователей тех, кто уже выбирал язык в личном чате.
+# Это достоверный признак, что они запускали бота; Business-контакты сюда не попадут.
+db.execute("UPDATE user_profiles SET started=1 WHERE user_id IN (SELECT chat_id FROM users)")
 ensure_column("user_limits", "subscription_until", "INTEGER")
 ensure_column("msgs", "sender_id", "INTEGER")
 ensure_column("msgs", "created_at", "INTEGER")
+db.execute("""
+    INSERT OR IGNORE INTO business_contacts
+        (user_id, first_name, username, first_seen_at, last_seen_at, message_count)
+    SELECT COALESCE(sender_id, chat_id), MAX(sender), '', MIN(COALESCE(created_at, 0)),
+           MAX(COALESCE(created_at, 0)), COUNT(*)
+    FROM msgs
+    WHERE COALESCE(sender_id, chat_id) IS NOT NULL
+    GROUP BY COALESCE(sender_id, chat_id)
+""")
+db.commit()
 db.execute("""CREATE TABLE IF NOT EXISTS download_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, service TEXT,
     created_at INTEGER NOT NULL, success INTEGER NOT NULL DEFAULT 1
@@ -507,19 +557,41 @@ def is_owner(user_id: int) -> bool:
 
 
 def register_user(user):
-    """Регистрирует пользователя при первом обращении к боту."""
+    """Регистрирует только человека, который начал личный диалог с ботом."""
     if user is None:
         return
+    now = int(time.time())
     db.execute(
-        """INSERT INTO user_profiles(user_id, first_name, username, registered_at, last_active_at)
-           VALUES (?, ?, ?, ?, ?)
+        """INSERT INTO user_profiles
+               (user_id, first_name, username, registered_at, last_active_at, started)
+           VALUES (?, ?, ?, ?, ?, 1)
            ON CONFLICT(user_id) DO UPDATE SET
              first_name=excluded.first_name,
              username=excluded.username,
-             last_active_at=excluded.last_active_at""",
-        (user.id, user.full_name or "", user.username or "", int(time.time()), int(time.time())),
+             last_active_at=excluded.last_active_at,
+             started=1""",
+        (user.id, user.full_name or "", user.username or "", now, now),
     )
     user_limit_row(user.id)
+    db.commit()
+
+
+def register_business_contact(user):
+    """Сохраняет собеседника Business отдельно от пользователей бота."""
+    if user is None:
+        return
+    now = int(time.time())
+    db.execute(
+        """INSERT INTO business_contacts
+               (user_id, first_name, username, first_seen_at, last_seen_at, message_count)
+           VALUES (?, ?, ?, ?, ?, 1)
+           ON CONFLICT(user_id) DO UPDATE SET
+             first_name=excluded.first_name,
+             username=excluded.username,
+             last_seen_at=excluded.last_seen_at,
+             message_count=business_contacts.message_count+1""",
+        (user.id, user.full_name or "", user.username or "", now, now),
+    )
     db.commit()
 
 
@@ -925,8 +997,7 @@ async def send_downloaded_file(target, path: str, caption: str | None):
         await send_photo(FSInputFile(path), caption=caption)
     except TelegramBadRequest:
         # Файл не похож на обычное фото (webp/повреждён/необычный формат) —
-        # присылаем как документ, чтобы не потерять медиа.
-        await send_document(FSInputFile(path), caption=caption)
+        # присылаем как документ, чтобы не потерять медиа.        await send_document(FSInputFile(path), caption=caption)
 
 
 def build_meta_caption(meta: dict, lang: str, prefix: str = "") -> str:
@@ -1016,6 +1087,7 @@ async def panel_action(c: CallbackQuery):
                LEFT JOIN user_limits l ON l.user_id=p.user_id
                LEFT JOIN user_usage u ON u.user_id=p.user_id
                  AND u.day=?
+               WHERE p.started=1
                ORDER BY p.registered_at DESC LIMIT 30""",
             (time.strftime("%Y-%m-%d", time.gmtime()),),
         ).fetchall()
@@ -1046,7 +1118,7 @@ async def panel_action(c: CallbackQuery):
     elif action == "search":
         await c.message.edit_text("🔎 <b>Поиск пользователя</b>\n\n<code>/searchuser имя</code>\n<code>/searchuser @username</code>\n<code>/searchuser 123456789</code>\n\nКарточка: <code>/user ID</code>", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="👥 Пользователи", callback_data="panel:users")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
     elif action == "broadcast":
-        await c.message.edit_text("📣 <b>Рассылка всем зарегистрированным пользователям</b>\n\nОтправь отдельным сообщением:\n<code>/broadcast Текст сообщения</code>\n\nДоступны только пользователи, которые ранее открывали чат с ботом.", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
+        await c.message.edit_text("📣 <b>Рассылка всем зарегистрированным пользователям</b>\n\nОтправь отдельным сообщением:\n<code>/broadcast Текст сообщения</code>\n\nПолучатели — только пользователи, которые нажали /start. Business-контакты исключены.", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
     elif action == "subscriptions":
         await c.message.edit_text("💎 <b>Управление подписками</b>\n\n<code>/plan ID free 30</code> — Free на 30 дней\n<code>/plan ID premium 30</code> — Premium на 30 дней\n<code>/plan ID vip 30</code> — VIP на 30 дней\n<code>/unlimited ID</code> — безлимит без срока\n<code>/user ID</code> — карточка и срок действия.\nЕсли дни не указаны, тариф назначается без срока.", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔎 Поиск", callback_data="panel:search")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
     elif action == "blacklist":
@@ -1066,8 +1138,8 @@ async def panel_action(c: CallbackQuery):
         enabled=setting("spam_protection",True)
         await c.message.edit_text("🛡 <b>Защита от спама</b>\n\nСтатус: <b>"+('Включена' if enabled else 'Выключена')+"</b>\nЛимит: 8 сообщений за 10 секунд.",parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Выключить" if enabled else "Включить",callback_data="spam:toggle")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
     elif action == "analytics":
-        total=db.execute("SELECT COUNT(*) FROM user_profiles").fetchone()[0]
-        active=db.execute("SELECT COUNT(*) FROM user_profiles WHERE last_active_at>=?",(int(time.time())-86400,)).fetchone()[0]
+        total=db.execute("SELECT COUNT(*) FROM user_profiles WHERE started=1").fetchone()[0]
+        active=db.execute("SELECT COUNT(*) FROM user_profiles WHERE started=1 AND last_active_at>=?",(int(time.time())-86400,)).fetchone()[0]
         downloads=db.execute("SELECT COUNT(*) FROM download_history WHERE success=1").fetchone()[0]
         services=db.execute("SELECT service,requests,successes,failures FROM service_stats ORDER BY requests DESC LIMIT 10").fetchall()
         lines=["📊 <b>Аналитика</b>","",f"Пользователей: <b>{total}</b>",f"Активны за 24 часа: <b>{active}</b>",f"Успешных загрузок: <b>{downloads}</b>","","<b>Популярные сервисы:</b>"]
@@ -1168,31 +1240,22 @@ def format_uptime(seconds: float) -> str:
 
 
 def _read_android_cpu_percent() -> float:
+    """Reads CPU utilization from /proc/stat (works on Linux/Railway and Termux)."""
     try:
         with open("/proc/stat", "r", encoding="utf-8") as f:
             values = [int(x) for x in f.readline().split()[1:]]
-
         idle = values[3] + (values[4] if len(values) > 4 else 0)
         total = sum(values)
-
         time.sleep(0.1)
-
         with open("/proc/stat", "r", encoding="utf-8") as f:
             values2 = [int(x) for x in f.readline().split()[1:]]
-
         idle2 = values2[3] + (values2[4] if len(values2) > 4 else 0)
         total2 = sum(values2)
-
         total_delta = total2 - total
         idle_delta = idle2 - idle
-
         if total_delta <= 0:
             return 0.0
-
-        return max(0.0, min(100.0,
-            (total_delta - idle_delta) / total_delta * 100.0
-        ))
-
+        return max(0.0, min(100.0, (total_delta - idle_delta) / total_delta * 100.0))
     except (OSError, ValueError, IndexError):
         return 0.0
 
@@ -1472,6 +1535,7 @@ async def admin_users(m: Message):
            FROM user_profiles p
            LEFT JOIN user_limits l ON l.user_id=p.user_id
            LEFT JOIN user_usage u ON u.user_id=p.user_id AND u.day=?
+           WHERE p.started=1
            ORDER BY p.registered_at DESC LIMIT 100""",
         (today,),
     ).fetchall()
@@ -1618,7 +1682,7 @@ async def admin_broadcast(m: Message):
     text = (m.text or "").partition(" ")[2].strip()
     if not text:
         return await m.answer("Использование: /broadcast Текст сообщения")
-    ids = [r[0] for r in db.execute("SELECT user_id FROM user_profiles").fetchall()]
+    ids = [r[0] for r in db.execute("SELECT user_id FROM user_profiles WHERE started=1").fetchall()]
     sent = failed = 0
     status = await m.answer(f"📣 Начинаю рассылку: {len(ids)} получателей.")
     for uid in ids:
@@ -1835,6 +1899,52 @@ async def on_mp3(m: Message):
     await status.delete()
 
 
+@dp.callback_query(F.data.startswith("dlq:"))
+async def on_download_choice(c: CallbackQuery):
+    parts = c.data.split(":")
+    if len(parts) != 4:
+        return await c.answer("Запрос устарел", show_alert=True)
+    _, key, mode, value = parts
+    item = PENDING_DOWNLOADS.get(key)
+    if not item or item["user_id"] != c.from_user.id:
+        return await c.answer("Запрос устарел. Отправьте ссылку ещё раз.", show_alert=True)
+    PENDING_DOWNLOADS.pop(key, None)
+    url = item["url"]
+    lang = get_lang(c.message.chat.id)
+    await c.answer("Начинаю загрузку")
+    await c.message.edit_text("⏳ Загружаю выбранный вариант...")
+    try:
+        if mode == "a":
+            path = None
+            try:
+                path, meta = await download_audio(url)
+                await bot.send_audio(c.message.chat.id, FSInputFile(path),
+                                     title=meta.get("title") or None,
+                                     performer=meta.get("author") or None)
+            finally:
+                if path:
+                    shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+            service = "YouTube MP3"
+        else:
+            height = int(value)
+            files, meta = await download_media(url, quality_height=height)
+            caption = build_meta_caption(meta, lang)
+            for i, path in enumerate(files):
+                try:
+                    await send_downloaded_file(c.message, path, caption if i == 0 else None)
+                finally:
+                    shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+            service = f"YouTube {height}p"
+        record_service(service, True)
+        if OWNER_ID is None or c.from_user.id != OWNER_ID:
+            record_user_download(c.from_user.id, service=service)
+        await c.message.delete()
+    except Exception as e:
+        record_service("YouTube choice", False)
+        record_error("download_choice", e)
+        await c.message.edit_text("Не удалось скачать выбранный вариант. Возможно, он недоступен или файл превышает лимит отправки.")
+
+
 @dp.message(
     lambda m: m.text and ANY_LINK_RE.search(m.text) and not SOCIAL_RE.search(m.text)
 )
@@ -1854,11 +1964,26 @@ async def on_social_link(m: Message):
         return await m.answer(access_error)
     lang = get_lang(m.chat.id)
     url = SOCIAL_RE.search(m.text).group(0)
-    status = await m.answer(t("insta_downloading", lang))
     service = next((name for name, pattern in [
         ("Instagram", INSTAGRAM_RE), ("TikTok", TIKTOK_RE), ("YouTube", YOUTUBE_RE),
         ("Pinterest", PINTEREST_RE), ("Threads", THREADS_RE), ("X/Twitter", TWITTER_RE), ("VK", VK_RE)
     ] if pattern.search(url)), "Other")
+    if YOUTUBE_RE.search(url):
+        try:
+            heights = await available_youtube_qualities(url)
+            if heights:
+                key = secrets.token_urlsafe(5).replace("-", "").replace("_", "")[:8]
+                PENDING_DOWNLOADS[key] = {"url": url, "user_id": m.from_user.id}
+                # Ограничиваем число незавершённых запросов в памяти.
+                while len(PENDING_DOWNLOADS) > 500:
+                    PENDING_DOWNLOADS.pop(next(iter(PENDING_DOWNLOADS)))
+                return await m.answer(
+                    "Выберите качество видео или скачайте только аудио:",
+                    reply_markup=quality_keyboard(key, heights[:8]),
+                )
+        except Exception as e:
+            record_error("youtube_probe", e)
+    status = await m.answer(t("insta_downloading", lang))
     try:
         files, meta = await download_media(url)
         record_service(service, True)
@@ -1871,8 +1996,7 @@ async def on_social_link(m: Message):
     caption = build_meta_caption(meta, lang)
     for i, path in enumerate(files):
         try:
-            cap = caption if i == 0 else None
-            await send_downloaded_file(m, path, cap)
+            cap = caption if i == 0 else None            await send_downloaded_file(m, path, cap)
         finally:
             shutil.rmtree(os.path.dirname(path), ignore_errors=True)
     if OWNER_ID is None or m.from_user.id != OWNER_ID:
@@ -1909,8 +2033,8 @@ async def on_message(m: Message):
                 await send_media(owner_chat, rtype, rfile, t("reply_media", lang))
         return  # остальные сообщения владельца не отслеживаем
 
-    # Добавляем собеседника из Telegram Business в список пользователей.
-    register_user(m.from_user)
+    # Собеседник Telegram Business — отдельный контакт, не пользователь бота.
+    register_business_contact(m.from_user)
 
     mtype, file_id = extract_media(m)
     text = m.text or m.caption or ""
