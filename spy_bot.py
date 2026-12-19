@@ -736,6 +736,99 @@ def is_owner(user_id: int) -> bool:
     return row is not None
 
 
+ADMIN_PERMISSIONS = {"panel","users","broadcast","subscriptions","blacklist","spam","analytics","server","audit","features","storage","settings","history","search","export","limits"}
+db.execute("""CREATE TABLE IF NOT EXISTS bot_admins (user_id INTEGER PRIMARY KEY, username TEXT, permissions TEXT NOT NULL DEFAULT '[]', added_by INTEGER NOT NULL, added_at INTEGER NOT NULL)""")
+db.commit()
+
+def admin_permissions(user_id: int) -> set[str]:
+    import json
+    row=db.execute("SELECT permissions FROM bot_admins WHERE user_id=?",(user_id,)).fetchone()
+    try: return set(json.loads(row[0] or "[]")) & ADMIN_PERMISSIONS if row else set()
+    except Exception: return set()
+
+def has_permission(user_id: int, permission: str) -> bool:
+    return is_owner(user_id) or permission in admin_permissions(user_id)
+
+
+def data_owner_id(user_id: int) -> int:
+    """Возвращает ID владельца данных, к которому привязан администратор."""
+    if OWNER_ID is not None:
+        return OWNER_ID
+    if is_owner(user_id):
+        return user_id
+    row = db.execute(
+        "SELECT added_by FROM bot_admins WHERE user_id=?", (user_id,)
+    ).fetchone()
+    return int(row[0]) if row else user_id
+
+def admin_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Добавить администратора",callback_data="admins:add_help")],
+        [InlineKeyboardButton(text="📋 Список администраторов",callback_data="admins:list")],
+        [InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]])
+
+@dp.message(Command("admins"))
+async def manage_admins_command(m: Message):
+    if not is_owner(m.from_user.id): return await m.answer("⛔ Только владелец может управлять администраторами.")
+    await m.answer("👮 Администраторы\nДобавить: /admin_add @username или /admin_add ID\nПрава: /admin_rights ID users,broadcast,history\nУдалить: /admin_remove ID\nДоступные права: "+", ".join(sorted(ADMIN_PERMISSIONS)),reply_markup=admin_keyboard())
+
+@dp.message(Command("admin_add"))
+async def admin_add_command(m: Message):
+    if not is_owner(m.from_user.id): return await m.answer("⛔ Только владелец может назначать администраторов.")
+    parts=(m.text or "").split(maxsplit=1)
+    if len(parts)<2: return await m.answer("Формат: /admin_add @username или /admin_add TELEGRAM_ID")
+    target=parts[1].strip()
+    if target.lstrip("@").isdigit():
+        user_id=int(target.lstrip("@")); username=""
+    else:
+        username=target.lstrip("@").casefold()
+        known=db.execute("SELECT user_id,username FROM user_profiles WHERE lower(username)=?",(username,)).fetchone()
+        if not known:
+            return await m.answer("Не могу определить личный Telegram ID по username: Telegram Bot API не раскрывает ID произвольных пользователей. Пусть пользователь сначала нажмёт /start у бота, затем повтори /admin_add @username; либо используй числовой ID.")
+        user_id=int(known[0]); username=known[1] or username
+    if is_owner(user_id): return await m.answer("Этот пользователь уже владелец.")
+    db.execute("INSERT INTO bot_admins(user_id,username,permissions,added_by,added_at) VALUES(?,?,'[]',?,?) ON CONFLICT(user_id) DO UPDATE SET username=excluded.username",(user_id,username,m.from_user.id,int(time.time())))
+    db.commit(); audit("admin_add",user_id,"Добавлен администратор")
+    await m.answer(f"✅ Добавлен администратор. ID: <code>{user_id}</code>\nВыдай права: /admin_rights {user_id} users,broadcast",parse_mode="HTML")
+
+@dp.message(Command("admin_remove"))
+async def admin_remove_command(m: Message):
+    if not is_owner(m.from_user.id): return await m.answer("⛔ Только владелец может удалять администраторов.")
+    p=(m.text or "").split(maxsplit=1)
+    if len(p)<2 or not p[1].isdigit(): return await m.answer("Формат: /admin_remove TELEGRAM_ID")
+    uid=int(p[1]); db.execute("DELETE FROM bot_admins WHERE user_id=?",(uid,)); db.commit(); audit("admin_remove",uid,"Доступ отозван")
+    await m.answer(f"✅ Доступ {uid} отозван.")
+
+@dp.message(Command("admin_rights"))
+async def admin_rights_command(m: Message):
+    if not is_owner(m.from_user.id): return await m.answer("⛔ Только владелец может менять права.")
+    p=(m.text or "").split(maxsplit=2)
+    if len(p)<3 or not p[1].isdigit(): return await m.answer("Формат: /admin_rights ID users,broadcast\nДля снятия всех прав: /admin_rights ID none")
+    uid=int(p[1]); raw=p[2].strip().lower(); rights=set() if raw=="none" else {x.strip() for x in raw.split(",") if x.strip()}
+    invalid=rights-ADMIN_PERMISSIONS
+    if invalid: return await m.answer("Неизвестные права: "+", ".join(sorted(invalid))+"\nДопустимые: "+", ".join(sorted(ADMIN_PERMISSIONS)))
+    if not db.execute("SELECT 1 FROM bot_admins WHERE user_id=?",(uid,)).fetchone(): return await m.answer("Администратор не найден.")
+    import json
+    db.execute("UPDATE bot_admins SET permissions=? WHERE user_id=?",(json.dumps(sorted(rights)),uid)); db.commit(); audit("admin_rights",uid,",".join(sorted(rights)) or "none")
+    await m.answer("✅ Права сохранены: "+(", ".join(sorted(rights)) if rights else "нет активных прав"))
+
+@dp.callback_query(F.data.startswith("admins:"))
+async def admins_callback(c: CallbackQuery):
+    if not is_owner(c.from_user.id): return await c.answer("Только владелец.",show_alert=True)
+    action=c.data.split(":",1)[1]
+    if action=="add_help":
+        await c.message.edit_text("Добавить: /admin_add @username или /admin_add ID\nПрава: /admin_rights ID users,broadcast,history\nУдалить: /admin_remove ID",reply_markup=admin_keyboard())
+    elif action=="list":
+        rows=db.execute("SELECT user_id,username,permissions FROM bot_admins ORDER BY added_at DESC").fetchall()
+        import json
+        lines=[]
+        for uid,username,raw in rows:
+            try: rights=", ".join(json.loads(raw or "[]")) or "нет прав"
+            except Exception: rights="ошибка данных"
+            lines.append(f"• <code>{uid}</code> @{html.escape(username or 'без username')}\n  Права: {html.escape(rights)}")
+        await c.message.edit_text("👮 Администраторы\n\n"+("\n".join(lines) if lines else "Список пуст."),parse_mode="HTML",reply_markup=admin_keyboard())
+    await c.answer()
+
 def merge_imported_database(source_path: str) -> tuple[str, dict]:
     """Проверяет резервную SQLite-базу и безопасно объединяет старые записи."""
     source = sqlite3.connect(source_path)
@@ -1381,6 +1474,7 @@ def panel_keyboard():
         [InlineKeyboardButton(text="🚫 Чёрный список", callback_data="panel:blacklist"), InlineKeyboardButton(text="🛡 Антиспам", callback_data="panel:spam")],
         [InlineKeyboardButton(text="📊 Аналитика", callback_data="panel:analytics"), InlineKeyboardButton(text="🖥 Сервер и ошибки", callback_data="panel:server")],
         [InlineKeyboardButton(text="🧾 Журнал действий", callback_data="panel:audit")],
+        [InlineKeyboardButton(text="👮 Администраторы", callback_data="panel:admins")],
         [InlineKeyboardButton(text="🧩 Функции", callback_data="panel:features"), InlineKeyboardButton(text="💾 Хранилище", callback_data="panel:storage")],
         [InlineKeyboardButton(text="⚙️ Настройки", callback_data="panel:settings"), InlineKeyboardButton(text="🌐 Язык", callback_data="panel:language")],
         [InlineKeyboardButton(text="📤 Экспорт истории", callback_data="panel:export")],
@@ -1408,16 +1502,37 @@ def features_keyboard():
 
 @dp.message(Command("panel"))
 async def on_panel(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "panel"):
         return await m.answer("⛔ Доступ запрещён.")
     await m.answer("🛠 Панель управления", reply_markup=panel_keyboard())
 
 
 @dp.callback_query(F.data.startswith("panel:"))
 async def panel_action(c: CallbackQuery):
-    if not is_owner(c.from_user.id):
-        return await c.answer("Доступ запрещён", show_alert=True)
     action = c.data.split(":",1)[1]
+    if action == "admins":
+        if not is_owner(c.from_user.id):
+            return await c.answer("Только владелец может управлять администраторами.", show_alert=True)
+        await c.message.edit_text(
+            "👮 Администраторы\nДобавить: /admin_add @username или /admin_add ID"
+            "\nПрава: /admin_rights ID users,broadcast,history"
+            "\nУдалить: /admin_remove ID",
+            reply_markup=admin_keyboard(),
+        )
+        await c.answer()
+        return
+    panel_permissions = {
+        "home": "panel", "settings": "settings", "language": "settings",
+        "features": "features", "storage": "storage", "users": "users",
+        "search": "search", "broadcast": "broadcast", "subscriptions": "subscriptions",
+        "blacklist": "blacklist", "banhelp": "blacklist", "spam": "spam",
+        "analytics": "analytics", "server": "server", "audit": "audit",
+        "export": "export",
+    }
+    if action not in panel_permissions:
+        return await c.answer("Раздел недоступен.", show_alert=True)
+    if not has_permission(c.from_user.id, panel_permissions[action]):
+        return await c.answer("Недостаточно прав для этого раздела.", show_alert=True)
     lang = get_lang(c.message.chat.id)
     if action == "home":
         await c.message.edit_text("🛠 Панель управления", reply_markup=panel_keyboard())
@@ -1513,7 +1628,7 @@ async def panel_action(c: CallbackQuery):
         lines += [f"• {fmt_date(ts)} — {html.escape(act)} {target or ''} {html.escape(details or '')}" for act,target,details,ts in rows] or ["Записей пока нет."]
         await c.message.edit_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Обновить",callback_data="panel:audit")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
     elif action == "export":
-        rows = db.execute("SELECT conn_id,chat_id,msg_id,sender,text,mtype,file_id FROM msgs WHERE conn_id IN (SELECT conn_id FROM owners WHERE owner_id=?) ORDER BY chat_id,msg_id", (c.from_user.id,)).fetchall()
+        rows = db.execute("SELECT conn_id,chat_id,msg_id,sender,text,mtype,file_id FROM msgs WHERE conn_id IN (SELECT conn_id FROM owners WHERE owner_id=?) ORDER BY chat_id,msg_id", (data_owner_id(c.from_user.id),)).fetchall()
         buf = io.StringIO(); writer = csv.writer(buf); writer.writerow(["connection_id","chat_id","message_id","sender","text","media_type","telegram_file_id"]); writer.writerows(rows)
         data = io.BytesIO(buf.getvalue().encode("utf-8-sig")); data.name = "message_history.csv"
         await bot.send_document(c.message.chat.id, FSInputFile(data, filename="message_history.csv"), caption=f"Экспорт истории: {len(rows)} записей")
@@ -1522,7 +1637,7 @@ async def panel_action(c: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("blacklist:unban:"))
 async def panel_blacklist_unban(c: CallbackQuery):
-    if not is_owner(c.from_user.id): return await c.answer("Доступ запрещён",show_alert=True)
+    if not has_permission(c.from_user.id, "blacklist"): return await c.answer("Доступ запрещён",show_alert=True)
     try: uid=int(c.data.rsplit(":",1)[1])
     except ValueError: return await c.answer("Неверный ID",show_alert=True)
     user_limit_row(uid)
@@ -1541,7 +1656,7 @@ async def panel_blacklist_unban(c: CallbackQuery):
 
 @dp.callback_query(F.data == "spam:toggle")
 async def panel_spam_toggle(c: CallbackQuery):
-    if not is_owner(c.from_user.id): return await c.answer("Доступ запрещён",show_alert=True)
+    if not has_permission(c.from_user.id, "spam"): return await c.answer("Доступ запрещён",show_alert=True)
     set_setting("spam_protection",not setting("spam_protection",True))
     enabled=setting("spam_protection",True)
     audit("spam_protection",None,"enabled" if enabled else "disabled")
@@ -1550,7 +1665,7 @@ async def panel_spam_toggle(c: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("toggle:"))
 async def toggle_feature(c: CallbackQuery):
-    if not is_owner(c.from_user.id):
+    if not has_permission(c.from_user.id, "features"):
         return await c.answer("Доступ запрещён", show_alert=True)
     key = c.data.split(":",1)[1]
     if key not in {"media","platform_youtube","platform_instagram","platform_tiktok","platform_pinterest","platform_threads","platform_twitter","platform_vk","mp3","monitor","alerts"}:
@@ -1562,7 +1677,7 @@ async def toggle_feature(c: CallbackQuery):
 
 @dp.callback_query(F.data == "storage:cleanup")
 async def storage_cleanup(c: CallbackQuery):
-    if not is_owner(c.from_user.id):
+    if not has_permission(c.from_user.id, "storage"):
         return await c.answer("Доступ запрещён", show_alert=True)
     cutoff = int(time.time()) - 180*86400
     # Сначала очищаем старые события; историю сообщений без даты не удаляем автоматически.
@@ -1666,7 +1781,7 @@ def format_bytes(value: int) -> str:
 @dp.message(Command("server"))
 async def on_server(m: Message):
     lang = get_lang(m.chat.id)
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "server"):
         await m.answer(t("not_owner", lang))
         return
     try:
@@ -1789,13 +1904,13 @@ async def receive_database_import(m: Message):
 @dp.message(Command("contacts"))
 async def on_contacts(m: Message):
     lang = get_lang(m.chat.id)
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "history"):
         await m.answer(t("not_owner", lang))
         return
     rows = db.execute(
         "SELECT DISTINCT chat_id, sender FROM msgs WHERE conn_id IN "
         "(SELECT conn_id FROM owners WHERE owner_id=?)",
-        (m.from_user.id,),
+        (data_owner_id(m.from_user.id),),
     ).fetchall()
     if not rows:
         await m.answer(t("no_contacts", lang))
@@ -1807,7 +1922,7 @@ async def on_contacts(m: Message):
 @dp.message(Command("history"))
 async def on_history(m: Message):
     lang = get_lang(m.chat.id)
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "history"):
         await m.answer(t("not_owner", lang))
         return
     parts = m.text.split(maxsplit=1)
@@ -1824,7 +1939,7 @@ async def on_history(m: Message):
         "SELECT msg_id, sender, text, mtype, file_id FROM msgs "
         "WHERE chat_id=? AND conn_id IN (SELECT conn_id FROM owners WHERE owner_id=?) "
         "ORDER BY msg_id",
-        (target_chat_id, m.from_user.id),
+        (target_chat_id, data_owner_id(m.from_user.id)),
     ).fetchall()
     if not rows:
         await m.answer(t("no_history", lang))
@@ -1849,7 +1964,7 @@ async def on_history(m: Message):
 @dp.message(Command("search"))
 async def on_search(m: Message):
     lang = get_lang(m.chat.id)
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "search"):
         await m.answer(t("not_owner", lang))
         return
     parts = m.text.split(maxsplit=1)
@@ -1862,7 +1977,7 @@ async def on_search(m: Message):
         "SELECT sender, chat_id, text FROM msgs "
         "WHERE text LIKE ? AND conn_id IN (SELECT conn_id FROM owners WHERE owner_id=?) "
         "ORDER BY chat_id, msg_id",
-        (f"%{query}%", m.from_user.id),
+        (f"%{query}%", data_owner_id(m.from_user.id)),
     ).fetchall()
     if not rows:
         await m.answer(t("no_search_results", lang).format(query=html.escape(query)))
@@ -1886,7 +2001,7 @@ async def on_search(m: Message):
 @dp.message(Command("stats"))
 async def on_stats(m: Message):
     lang = get_lang(m.chat.id)
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "analytics"):
         await m.answer(t("not_owner", lang))
         return
 
@@ -1899,7 +2014,7 @@ async def on_stats(m: Message):
             target_chat_id = None  # игнорируем мусор в аргументе, показываем по всем чатам
 
     base_where = "conn_id IN (SELECT conn_id FROM owners WHERE owner_id=?)"
-    params = [m.from_user.id]
+    params = [data_owner_id(m.from_user.id)]
     if target_chat_id is not None:
         base_where += " AND chat_id=?"
         params.append(target_chat_id)
@@ -1931,7 +2046,7 @@ async def on_stats(m: Message):
 
 @dp.message(Command("users"))
 async def admin_users(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "users"):
         return await m.answer("⛔ Доступ запрещён.")
 
     today = time.strftime("%Y-%m-%d", time.gmtime())
@@ -1983,7 +2098,7 @@ async def admin_users(m: Message):
     await m.answer("\n".join(lines), parse_mode="HTML")
 @dp.message(Command("limit"))
 async def admin_limit(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "limits"):
         return await m.answer("⛔ Доступ запрещён.")
     parts = (m.text or "").split()
     if len(parts) != 3:
@@ -2006,7 +2121,7 @@ async def admin_limit(m: Message):
 
 @dp.message(Command("plan"))
 async def admin_plan(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "subscriptions"):
         return await m.answer("⛔ Доступ запрещён.")
     parts = (m.text or "").split()
     plans = {"free": ("Free", 5), "premium": ("Premium", 50), "vip": ("VIP", 200)}
@@ -2035,7 +2150,7 @@ async def admin_plan(m: Message):
 
 @dp.message(Command("unlimited"))
 async def admin_unlimited(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "subscriptions"):
         return await m.answer("⛔ Доступ запрещён.")
     parts = (m.text or "").split()
     if len(parts) != 2 or not parts[1].isdigit():
@@ -2054,7 +2169,7 @@ async def admin_unlimited(m: Message):
 
 @dp.message(Command("ban"))
 async def admin_ban(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "blacklist"):
         return await m.answer("⛔ Доступ запрещён.")
     parts = (m.text or "").split()
     if len(parts) != 2 or not parts[1].isdigit():
@@ -2069,7 +2184,7 @@ async def admin_ban(m: Message):
 
 @dp.message(Command("unban"))
 async def admin_unban(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "blacklist"):
         return await m.answer("⛔ Доступ запрещён.")
     parts = (m.text or "").split()
     if len(parts) != 2 or not parts[1].isdigit():
@@ -2085,7 +2200,7 @@ async def admin_unban(m: Message):
 
 @dp.message(Command("broadcast"))
 async def admin_broadcast(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "broadcast"):
         return await m.answer("⛔ Доступ запрещён.")
     text = (m.text or "").partition(" ")[2].strip()
     if not text:
@@ -2106,7 +2221,7 @@ async def admin_broadcast(m: Message):
 
 @dp.message(Command("searchuser"))
 async def admin_search_user(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "search"):
         return await m.answer("⛔ Доступ запрещён.")
     q = (m.text or "").partition(" ")[2].strip()
     if not q:
@@ -2149,7 +2264,7 @@ async def admin_search_user(m: Message):
 
 @dp.message(Command("user"))
 async def admin_user_card(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "users"):
         return await m.answer("⛔ Доступ запрещён.")
     q = (m.text or "").partition(" ")[2].strip()
     uid = find_profile_id(q) if q else None
@@ -2206,7 +2321,7 @@ async def admin_user_card(m: Message):
 
 @dp.message(Command("userhistory"))
 async def admin_user_history(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "history"):
         return await m.answer("⛔ Доступ запрещён.")
     parts = (m.text or "").split()
     if len(parts) != 2 or not parts[1].isdigit():
@@ -2225,7 +2340,7 @@ async def admin_user_history(m: Message):
 
 @dp.message(Command("popular"))
 async def admin_popular(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "analytics"):
         return await m.answer("⛔ Доступ запрещён.")
     rows = db.execute("SELECT service,requests,successes,failures FROM service_stats ORDER BY requests DESC").fetchall()
     if not rows:
@@ -2237,7 +2352,7 @@ async def admin_popular(m: Message):
 
 @dp.message(Command("errors"))
 async def admin_errors(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "server"):
         return await m.answer("⛔ Доступ запрещён.")
     rows = db.execute("SELECT source,details,ts FROM bot_errors ORDER BY id DESC LIMIT 15").fetchall()
     if not rows:
@@ -2249,7 +2364,7 @@ async def admin_errors(m: Message):
 
 @dp.message(Command("audit"))
 async def admin_audit_log(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "audit"):
         return await m.answer("⛔ Доступ запрещён.")
     rows = db.execute("SELECT action,target_id,details,ts FROM admin_audit ORDER BY id DESC LIMIT 20").fetchall()
     if not rows:
