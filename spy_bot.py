@@ -1240,9 +1240,8 @@ async def send_downloaded_file(target, path: str, caption: str | None, instagram
     file_size = os.path.getsize(path) if os.path.isfile(path) else 0
     needs_transcode = False
 
-    if is_video and instagram:
-        # Instagram: не запускаем проблемное перекодирование; отправляем исходный файл.
-        # Если Telegram не примет его как видео, отправляем как документ, сохраняя файл.
+    if is_video and instagram and file_size <= 48 * 1024 * 1024:
+        # Небольшие Instagram-видео отправляем без перекодирования.
         try:
             await send_video(FSInputFile(path), caption=caption)
         except TelegramBadRequest:
@@ -1273,6 +1272,7 @@ async def send_downloaded_file(target, path: str, caption: str | None, instagram
             and video_codec == "h264"
             and audio_codec in ("aac", None)
             and file_size > 0
+            and not (instagram and file_size > 48 * 1024 * 1024)
         )
         needs_transcode = not compatible_original
 
@@ -1293,19 +1293,42 @@ async def send_downloaded_file(target, path: str, caption: str | None, instagram
             audio_kbps = 96
             total_kbps = (target_bytes * 8 / duration) / 1000
             video_kbps = max(120, int((total_kbps - audio_kbps) * 0.92))
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-i", path,
-                    "-vf", "scale=min(1280\\,iw):-2",
-                    "-c:v", "libx264", "-preset", "veryfast",
-                    "-b:v", f"{video_kbps}k", "-maxrate", f"{video_kbps}k",
-                    "-bufsize", f"{video_kbps * 2}k",
-                    "-c:a", "aac", "-b:a", f"{audio_kbps}k",
-                    "-movflags", "+faststart", mp4_path,
-                ],
-                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                timeout=900,
-            )
+            if instagram:
+                # Для больших Instagram-видео: сначала качественный CRF encode,
+                # без уменьшения разрешения; затем при необходимости — режим под лимит Telegram.
+                subprocess.run(
+                    ["ffmpeg", "-y", "-i", path, "-c:v", "libx264",
+                     "-preset", "slow", "-crf", "18", "-pix_fmt", "yuv420p",
+                     "-c:a", "aac", "-b:a", "192k",
+                     "-movflags", "+faststart", mp4_path],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    timeout=1800,
+                )
+                if os.path.getsize(mp4_path) > 48 * 1024 * 1024:
+                    os.remove(mp4_path)
+                    subprocess.run(
+                        ["ffmpeg", "-y", "-i", path, "-c:v", "libx264",
+                         "-preset", "slow", "-b:v", f"{video_kbps}k",
+                         "-maxrate", f"{video_kbps}k", "-bufsize", f"{video_kbps * 2}k",
+                         "-c:a", "aac", "-b:a", f"{audio_kbps}k",
+                         "-movflags", "+faststart", mp4_path],
+                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                        timeout=1800,
+                    )
+            else:
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-i", path,
+                        "-vf", "scale=min(1280\\,iw):-2",
+                        "-c:v", "libx264", "-preset", "veryfast",
+                        "-b:v", f"{video_kbps}k", "-maxrate", f"{video_kbps}k",
+                        "-bufsize", f"{video_kbps * 2}k",
+                        "-c:a", "aac", "-b:a", f"{audio_kbps}k",
+                        "-movflags", "+faststart", mp4_path,
+                    ],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    timeout=900,
+                )
             if os.path.isfile(mp4_path) and os.path.getsize(mp4_path) > 0:
                 await send_video(FSInputFile(mp4_path), caption=caption)
                 return
