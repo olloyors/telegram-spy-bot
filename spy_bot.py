@@ -69,7 +69,7 @@ ANSI_RE = re.compile(r"\\x1b\\[[0-9;]*m")
 
 # Локальная проверка тестового файла cookies.
 # Файл не публикуется в GitHub и не передаётся yt-dlp.
-COOKIE_TEST_FILE = "m.youtube.com_cookies.txt"
+COOKIE_TEST_FILE = "cookies.txt"
 
 
 def check_local_cookie_file(path: str = COOKIE_TEST_FILE) -> tuple[bool, int]:
@@ -95,7 +95,7 @@ def check_local_cookie_file(path: str = COOKIE_TEST_FILE) -> tuple[bool, int]:
 
 # Покупатель кладёт собственный Netscape cookies-файл рядом со скриптом.
 # Сам файл cookies.txt исключён из Git и не должен публиковаться.
-COOKIE_FILE = os.getenv("YTDLP_COOKIE_FILE", "m.youtube.com_cookies.txt")
+COOKIE_FILE = os.getenv("YTDLP_COOKIE_FILE", "cookies.txt")
 
 
 def _with_local_cookies(options: dict) -> dict:
