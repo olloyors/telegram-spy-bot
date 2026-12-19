@@ -2022,7 +2022,7 @@ async def on_stats(m: Message):
 
 @dp.message(Command("users"))
 async def admin_users(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "users"):
         return await m.answer("⛔ Доступ запрещён.")
 
     today = time.strftime("%Y-%m-%d", time.gmtime())
@@ -2074,7 +2074,7 @@ async def admin_users(m: Message):
     await m.answer("\n".join(lines), parse_mode="HTML")
 @dp.message(Command("limit"))
 async def admin_limit(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "limits"):
         return await m.answer("⛔ Доступ запрещён.")
     parts = (m.text or "").split()
     if len(parts) != 3:
@@ -2097,7 +2097,7 @@ async def admin_limit(m: Message):
 
 @dp.message(Command("plan"))
 async def admin_plan(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "subscriptions"):
         return await m.answer("⛔ Доступ запрещён.")
     parts = (m.text or "").split()
     plans = {"free": ("Free", 5), "premium": ("Premium", 50), "vip": ("VIP", 200)}
@@ -2126,7 +2126,7 @@ async def admin_plan(m: Message):
 
 @dp.message(Command("unlimited"))
 async def admin_unlimited(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "subscriptions"):
         return await m.answer("⛔ Доступ запрещён.")
     parts = (m.text or "").split()
     if len(parts) != 2 or not parts[1].isdigit():
@@ -2145,7 +2145,7 @@ async def admin_unlimited(m: Message):
 
 @dp.message(Command("ban"))
 async def admin_ban(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "blacklist"):
         return await m.answer("⛔ Доступ запрещён.")
     parts = (m.text or "").split()
     if len(parts) != 2 or not parts[1].isdigit():
@@ -2160,7 +2160,7 @@ async def admin_ban(m: Message):
 
 @dp.message(Command("unban"))
 async def admin_unban(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "blacklist"):
         return await m.answer("⛔ Доступ запрещён.")
     parts = (m.text or "").split()
     if len(parts) != 2 or not parts[1].isdigit():
@@ -2176,7 +2176,7 @@ async def admin_unban(m: Message):
 
 @dp.message(Command("broadcast"))
 async def admin_broadcast(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "broadcast"):
         return await m.answer("⛔ Доступ запрещён.")
     text = (m.text or "").partition(" ")[2].strip()
     if not text:
@@ -2197,7 +2197,7 @@ async def admin_broadcast(m: Message):
 
 @dp.message(Command("searchuser"))
 async def admin_search_user(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "search"):
         return await m.answer("⛔ Доступ запрещён.")
     q = (m.text or "").partition(" ")[2].strip()
     if not q:
@@ -2240,7 +2240,7 @@ async def admin_search_user(m: Message):
 
 @dp.message(Command("user"))
 async def admin_user_card(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "users"):
         return await m.answer("⛔ Доступ запрещён.")
     q = (m.text or "").partition(" ")[2].strip()
     uid = find_profile_id(q) if q else None
@@ -2297,7 +2297,7 @@ async def admin_user_card(m: Message):
 
 @dp.message(Command("userhistory"))
 async def admin_user_history(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "history"):
         return await m.answer("⛔ Доступ запрещён.")
     parts = (m.text or "").split()
     if len(parts) != 2 or not parts[1].isdigit():
@@ -2316,7 +2316,7 @@ async def admin_user_history(m: Message):
 
 @dp.message(Command("popular"))
 async def admin_popular(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "analytics"):
         return await m.answer("⛔ Доступ запрещён.")
     rows = db.execute("SELECT service,requests,successes,failures FROM service_stats ORDER BY requests DESC").fetchall()
     if not rows:
@@ -2328,7 +2328,7 @@ async def admin_popular(m: Message):
 
 @dp.message(Command("errors"))
 async def admin_errors(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "server"):
         return await m.answer("⛔ Доступ запрещён.")
     rows = db.execute("SELECT source,details,ts FROM bot_errors ORDER BY id DESC LIMIT 15").fetchall()
     if not rows:
@@ -2340,7 +2340,7 @@ async def admin_errors(m: Message):
 
 @dp.message(Command("audit"))
 async def admin_audit_log(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "audit"):
         return await m.answer("⛔ Доступ запрещён.")
     rows = db.execute("SELECT action,target_id,details,ts FROM admin_audit ORDER BY id DESC LIMIT 20").fetchall()
     if not rows:
