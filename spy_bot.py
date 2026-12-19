@@ -91,7 +91,7 @@ def check_local_cookie_file(path: str | None = None) -> tuple[bool, int]:
                     line = raw_line.strip()
                     if not line or line.startswith("#"):
                         continue
-                    if len(line.split("\\t")) == 7:
+                    if len(line.split("\t")) == 7:
                         valid_rows += 1
         except OSError:
             continue
