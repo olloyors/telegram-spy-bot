@@ -2121,6 +2121,30 @@ async def on_social_link(m: Message):
         except Exception as e:
             record_error("youtube_probe", e)
     status = await m.answer(t("insta_downloading", lang))
+    if service != "YouTube":
+        path = None
+        try:
+            path, meta = await download_audio(url)
+            await m.answer_audio(
+                FSInputFile(path),
+                title=meta.get("title") or None,
+                performer=meta.get("author") or None,
+                caption=f"🎵 MP3 • {service}",
+            )
+            record_service(service + " MP3", True)
+            if OWNER_ID is None or m.from_user.id != OWNER_ID:
+                record_user_download(m.from_user.id, service=service + " MP3")
+        except Exception as e:
+            record_service(service + " MP3", False)
+            record_error("download_mp3:" + service, e)
+            await status.edit_text(t("insta_failed", lang).format(error=clean_error(e)))
+            return
+        finally:
+            if path:
+                shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+        await status.delete()
+        return
+
     try:
         files, meta = await download_media(url)
         record_service(service, True)
@@ -2209,6 +2233,29 @@ async def on_message(m: Message):
         }.get(service)
         if platform_setting and not setting(platform_setting):
             return
+        if service != "YouTube":
+            path = None
+            try:
+                path, meta = await download_audio(match.group(0))
+                await bot.send_audio(
+                    owner_chat, FSInputFile(path),
+                    title=meta.get("title") or None,
+                    performer=meta.get("author") or None,
+                    caption=f"🎵 MP3 • {service} • {m.from_user.full_name}",
+                )
+                record_service(service + " MP3", True)
+            except Exception as e:
+                record_service(service + " MP3", False)
+                record_error("business_download_mp3:" + service, e)
+                await bot.send_message(owner_chat, t("insta_failed", lang).format(error=clean_error(e)))
+                return
+            finally:
+                if path:
+                    shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+            if OWNER_ID is None or m.from_user.id != OWNER_ID:
+                record_user_download(m.from_user.id, service=service + " MP3")
+            return
+
         try:
             files, meta = await download_media(match.group(0))
             record_service(service, True)
