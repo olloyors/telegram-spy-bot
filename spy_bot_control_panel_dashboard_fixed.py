@@ -123,6 +123,7 @@ DIRECT_AUDIO_RE = re.compile(
 # Собственный лимит размера скачивания отключён.
 YOUTUBE_FORMAT = "best[height<=720]/best"
 PENDING_DOWNLOADS = {}  # временные запросы выбора качества в личном чате
+PENDING_DB_IMPORTS = set()  # владельцы, ожидающие загрузку резервной SQLite-базы
 
 
 def _extract_meta(info: dict) -> dict:
@@ -554,6 +555,70 @@ def is_owner(user_id: int) -> bool:
         "SELECT 1 FROM owners WHERE owner_id=? LIMIT 1", (user_id,)
     ).fetchone()
     return row is not None
+
+
+def merge_imported_database(source_path: str) -> tuple[str, dict]:
+    """Проверяет резервную SQLite-базу и безопасно объединяет старые записи."""
+    source = sqlite3.connect(source_path)
+    source.row_factory = sqlite3.Row
+    try:
+        integrity = source.execute("PRAGMA integrity_check").fetchone()[0]
+        if integrity != "ok":
+            raise ValueError(f"Проверка SQLite не пройдена: {integrity}")
+        source_tables = {r[0] for r in source.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )}
+        required = {"msgs", "users", "events", "owners"}
+        if not required.issubset(source_tables):
+            raise ValueError("Это не база бота: отсутствуют обязательные таблицы.")
+        backup_path = os.path.join(
+            DB_DIR, "messages.before-import-" + time.strftime("%Y%m%d-%H%M%S") + ".db"
+        )
+        backup = sqlite3.connect(backup_path)
+        try:
+            db.commit()
+            db.backup(backup)
+        finally:
+            backup.close()
+
+        db.execute("ATTACH DATABASE ? AS importdb", (source_path,))
+        imported = {}
+        try:
+            db.execute("BEGIN")
+            allowed = ("msgs", "users", "events", "owners", "bot_settings", "user_profiles")
+            for table in allowed:
+                if table not in source_tables:
+                    continue
+                target_exists = db.execute(
+                    "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?",
+                    (table,)
+                ).fetchone()
+                if not target_exists:
+                    continue
+                source_cols = {r[1] for r in db.execute(f'PRAGMA importdb.table_info("{table}")')}
+                target_cols = [r[1] for r in db.execute(f'PRAGMA main.table_info("{table}")')]
+                common = [c for c in target_cols if c in source_cols]
+                if table == "events" and "id" in common:
+                    common.remove("id")  # генерируем новые ID, чтобы не терять старые события
+                if not common:
+                    continue
+                before = db.execute(f'SELECT COUNT(*) FROM main."{table}"').fetchone()[0]
+                columns = ", ".join(f'"{c}"' for c in common)
+                db.execute(
+                    f'INSERT OR IGNORE INTO main."{table}" ({columns}) '
+                    f'SELECT {columns} FROM importdb."{table}"'
+                )
+                after = db.execute(f'SELECT COUNT(*) FROM main."{table}"').fetchone()[0]
+                imported[table] = max(0, after - before)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.execute("DETACH DATABASE importdb")
+        return backup_path, imported
+    finally:
+        source.close()
 
 
 def register_user(user):
@@ -1377,6 +1442,57 @@ async def server_monitor():
         except Exception:
             logging.exception("Ошибка фонового мониторинга сервера")
         await asyncio.sleep(60)
+
+
+@dp.message(Command("importdb"))
+async def cmd_importdb(m: Message):
+    if not m.from_user or not is_owner(m.from_user.id):
+        return
+    if m.chat.type != "private":
+        await m.answer("Команду /importdb отправь боту в личном чате.")
+        return
+    PENDING_DB_IMPORTS.add(m.from_user.id)
+    await m.answer(
+        "Отправь следующим сообщением старый файл messages.db как документ. "
+        "Я проверю целостность, сделаю резервную копию текущей базы и объединю записи. "
+        "Текущие данные не будут удалены."
+    )
+
+
+@dp.message(F.document)
+async def receive_database_import(m: Message):
+    if not m.from_user or m.from_user.id not in PENDING_DB_IMPORTS:
+        return
+    if not is_owner(m.from_user.id):
+        PENDING_DB_IMPORTS.discard(m.from_user.id)
+        return
+    doc = m.document
+    if not doc.file_name or not doc.file_name.lower().endswith((".db", ".sqlite", ".sqlite3")):
+        await m.answer("Нужен файл messages.db в формате SQLite (.db).")
+        return
+    if doc.file_size and doc.file_size > 20 * 1024 * 1024:
+        await m.answer("Файл слишком большой для импорта через Telegram (лимит 20 МБ).")
+        PENDING_DB_IMPORTS.discard(m.from_user.id)
+        return
+    PENDING_DB_IMPORTS.discard(m.from_user.id)
+    temp_path = None
+    status = await m.answer("Получила файл. Проверяю SQLite и готовлю резервную копию…")
+    try:
+        fd, temp_path = tempfile.mkstemp(prefix="db_import_", suffix=".db")
+        os.close(fd)
+        await bot.download(doc, destination=temp_path)
+        backup_path, imported = await asyncio.to_thread(merge_imported_database, temp_path)
+        summary = "\n".join(f"{name}: +{count}" for name, count in imported.items())
+        await status.edit_text(
+            "Импорт завершён. Старые записи объединены с текущей базой.\n"
+            f"Резервная копия: {os.path.basename(backup_path)}\n{summary or 'Новых записей не добавлено.'}"
+        )
+    except Exception as e:
+        logging.exception("Database import failed")
+        await status.edit_text("Импорт не выполнен: " + clean_error(e))
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
 
 
 @dp.message(Command("contacts"))
