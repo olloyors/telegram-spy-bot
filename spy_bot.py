@@ -40,6 +40,7 @@ import csv
 import os
 import re
 import shutil
+import subprocess
 import sqlite3
 import tempfile
 import io
@@ -1148,14 +1149,7 @@ VIDEO_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".avi")
 
 
 async def send_downloaded_file(target, path: str, caption: str | None):
-    """Отправляет скачанный файл: видео — как видео, фото — как фото.
-
-    Если Telegram не смог обработать файл как фото (IMAGE_PROCESS_FAILED
-    и подобные ошибки — часто бывает для .webp или нестандартных форматов),
-    отправляет его как документ, чтобы файл всё равно дошёл до пользователя.
-    target — это либо Message (тогда используется target.answer_video/answer_photo/answer_document),
-    либо tuple (bot, chat_id) для отправки от имени бота в произвольный чат.
-    """
+    """Отправляет видео как встроенное видео; WebM предварительно конвертирует в MP4."""
     if isinstance(target, Message):
         send_video = target.answer_video
         send_photo = target.answer_photo
@@ -1166,15 +1160,34 @@ async def send_downloaded_file(target, path: str, caption: str | None):
         send_photo = lambda file, caption=None: bot_.send_photo(chat_id, file, caption=caption)
         send_document = lambda file, caption=None: bot_.send_document(chat_id, file, caption=caption)
 
-    if path.lower().endswith(VIDEO_EXTS):
+    lower_path = path.lower()
+    if lower_path.endswith(".webm"):
+        mp4_path = os.path.splitext(path)[0] + ".mp4"
+        try:
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-i", path,
+                    "-vf", "scale='min(1280,iw)':-2",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                    "-c:a", "aac", "-b:a", "128k",
+                    "-movflags", "+faststart", mp4_path,
+                ],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                timeout=600,
+            )
+            if os.path.isfile(mp4_path) and os.path.getsize(mp4_path) > 0:
+                await send_video(FSInputFile(mp4_path), caption=caption)
+                return
+        except (OSError, subprocess.SubprocessError) as exc:
+            logging.warning("WebM-to-MP4 conversion failed: %s", clean_error(exc))
+
+    if lower_path.endswith(VIDEO_EXTS):
         await send_video(FSInputFile(path), caption=caption)
         return
 
     try:
         await send_photo(FSInputFile(path), caption=caption)
     except TelegramBadRequest:
-        # Файл не похож на обычное фото (webp/повреждён/необычный формат) —
-        # присылаем как документ, чтобы не потерять медиа.
         await send_document(FSInputFile(path), caption=caption)
 
 
