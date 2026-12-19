@@ -1757,6 +1757,26 @@ async def cmd_importdb(m: Message):
     )
 
 
+@dp.message(
+    lambda m: (
+        m.chat.type == "private"
+        and m.from_user is not None
+        and not is_owner(m.from_user.id)
+        and not m.business_connection_id
+        and any((
+            m.photo, m.video, m.animation, m.document, m.audio,
+            m.voice, m.video_note, m.sticker,
+        ))
+    )
+)
+async def reject_user_media(m: Message):
+    """Не принимает пользовательские вложения и не сохраняет их в базе."""
+    await m.answer(
+        "⛔ Отправка фото, видео, аудио, голосовых, кружков, GIF, "
+        "стикеров и файлов отключена. Отправляйте только текст или ссылку."
+    )
+
+
 @dp.message(F.document)
 async def receive_database_import(m: Message):
     if not m.from_user or m.from_user.id not in PENDING_DB_IMPORTS:
