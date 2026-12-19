@@ -2367,7 +2367,7 @@ async def search_music_candidates(query: str, page: int = 0) -> list[dict]:
             "extract_flat": "in_playlist", "socket_timeout": 20,
         }
         with YoutubeDL(options) as ydl:
-            for prefix, source in (("ytsearch10:", "YouTube"), ("scsearch10:", "SoundCloud")):
+            for prefix, source in (("scsearch10:", "SoundCloud"), ("ytsearch10:", "YouTube")):
                 try:
                     data = ydl.extract_info(prefix + query, download=False)
                     entries = (data or {}).get("entries") or []
