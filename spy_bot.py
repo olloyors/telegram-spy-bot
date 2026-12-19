@@ -295,6 +295,20 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
                                                   if x.get("filepath") and os.path.isfile(x["filepath"])),
                                                  candidate)
                             if os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+                                if is_instagram:
+                                    # Отсекаем крошечные ошибочные файлы, которые Telegram показывает как 0:00.
+                                    size = os.path.getsize(candidate)
+                                    if size < 1024:
+                                        raise ValueError(f"Instagram вернул неполный файл ({size} байт)")
+                                    if candidate.lower().endswith(VIDEO_EXTS):
+                                        probe = subprocess.run(
+                                            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+                                             "-show_entries", "stream=codec_name", "-of",
+                                             "default=noprint_wrappers=1:nokey=1", candidate],
+                                            check=True, capture_output=True, text=True, timeout=30,
+                                        )
+                                        if not probe.stdout.strip():
+                                            raise ValueError("Instagram-файл не содержит видеопоток")
                                 files.append(candidate)
                         if not files:
                             raise FileNotFoundError("yt-dlp завершился без готового файла")
