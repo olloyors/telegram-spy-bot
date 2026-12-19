@@ -78,29 +78,6 @@ COOKIE_CANDIDATES = (
     "cookies.txt",
 )
 
-# Отдельные cookies для Instagram. Файл должен быть в Netscape-формате.
-INSTAGRAM_COOKIE_FILE = os.getenv("INSTAGRAM_COOKIE_FILE", "instagram_cookies.txt")
-INSTAGRAM_COOKIE_CANDIDATES = (
-    "/data/instagram_cookies.txt",
-    "/data/www.instagram.com_cookies.txt",
-    INSTAGRAM_COOKIE_FILE,
-)
-
-
-def _with_platform_cookies(options: dict, url: str) -> dict:
-    """Выбирает отдельный cookie-файл для Instagram или YouTube."""
-    configured = dict(options)
-    candidates = (
-        INSTAGRAM_COOKIE_CANDIDATES if INSTAGRAM_RE.search(url)
-        else COOKIE_CANDIDATES
-    )
-    for candidate in candidates:
-        if candidate and os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
-            configured["cookiefile"] = candidate
-            return configured
-    return _with_local_cookies(configured) if candidates is COOKIE_CANDIDATES else configured
-
-
 def check_local_cookie_file(path: str | None = None) -> tuple[bool, int]:
     """Проверяет наличие и структуру Netscape-файла, не раскрывая его значения."""
     candidates = (path,) if path else COOKIE_CANDIDATES
@@ -273,7 +250,7 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
             if fmt:
                 attempt_opts["format"] = fmt
             try:
-                with YoutubeDL(_with_platform_cookies(attempt_opts, url)) as ydl:
+                with YoutubeDL(_with_local_cookies(attempt_opts)) as ydl:
                     info = ydl.extract_info(url, download=True)
                     entries = [e for e in info.get("entries", []) if e] if info.get("entries") else [info]
                     files = []
@@ -1213,7 +1190,6 @@ async def send_downloaded_file(target, path: str, caption: str | None):
 
     lower_path = path.lower()
     is_video = lower_path.endswith(VIDEO_EXTS)
-    max_upload_bytes = 45 * 1024 * 1024  # headroom below Telegram Bot API's 50 MB limit
     file_size = os.path.getsize(path) if os.path.isfile(path) else 0
     needs_transcode = False
 
@@ -1240,7 +1216,7 @@ async def send_downloaded_file(target, path: str, caption: str | None):
             lower_path.endswith((".mp4", ".m4v"))
             and video_codec == "h264"
             and audio_codec in ("aac", None)
-            and 0 < file_size <= max_upload_bytes
+            and file_size > 0
         )
         needs_transcode = not compatible_original
 
@@ -1274,7 +1250,7 @@ async def send_downloaded_file(target, path: str, caption: str | None):
                 check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 timeout=900,
             )
-            if os.path.isfile(mp4_path) and 0 < os.path.getsize(mp4_path) <= max_upload_bytes:
+            if os.path.isfile(mp4_path) and os.path.getsize(mp4_path) > 0:
                 await send_video(FSInputFile(mp4_path), caption=caption)
                 return
             logging.warning("Compressed video still exceeds Telegram upload limit; size=%s",
@@ -1284,8 +1260,8 @@ async def send_downloaded_file(target, path: str, caption: str | None):
 
         # If compression did not produce an uploadable file, return a clear error
         # rather than retrying the oversized original and producing Request Entity Too Large.
-        if not os.path.isfile(mp4_path) or os.path.getsize(mp4_path) > max_upload_bytes:
-            raise RuntimeError("Видео не удалось уменьшить до лимита Telegram (45 МБ).")
+        if not os.path.isfile(mp4_path) or os.path.getsize(mp4_path) <= 0:
+            raise RuntimeError("Не удалось подготовить видеофайл для отправки в Telegram.")
 
         await send_video(FSInputFile(mp4_path), caption=caption)
         return
