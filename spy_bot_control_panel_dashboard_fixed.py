@@ -437,7 +437,14 @@ ensure_column("user_profiles", "started", "INTEGER NOT NULL DEFAULT 0")
 db.execute("UPDATE user_profiles SET started=1 WHERE user_id IN (SELECT chat_id FROM users)")
 ensure_column("user_limits", "subscription_until", "INTEGER")
 ensure_column("msgs", "sender_id", "INTEGER")
+ensure_column("msgs", "sender_username", "TEXT NOT NULL DEFAULT ''")
 ensure_column("msgs", "created_at", "INTEGER")
+db.execute("""
+    UPDATE msgs SET sender_username = COALESCE(
+        (SELECT username FROM business_contacts
+         WHERE business_contacts.user_id = msgs.sender_id), '')
+    WHERE sender_username = '' AND sender_id IS NOT NULL
+""")
 db.execute("""
     INSERT OR IGNORE INTO business_contacts
         (user_id, first_name, username, first_seen_at, last_seen_at, message_count)
@@ -1149,9 +1156,15 @@ def build_meta_caption(meta: dict, lang: str, prefix: str = "") -> str:
 
 def who(user) -> str:
     """Форматирует отправителя как 'Имя (@username) [id]'."""
-    name = html.escape(user.full_name)
-    uname = f" (@{html.escape(user.username)})" if user.username else ""
-    return f"{name}{uname} [{user.id}]"
+    return who_fields(user.full_name, user.username, user.id)
+
+
+def who_fields(name: str, username: str | None, user_id: int | None) -> str:
+    """Безопасно форматирует сохранённые данные отправителя."""
+    safe_name = html.escape(name or "Неизвестный пользователь")
+    uname = f" (@{html.escape(username)})" if username else ""
+    uid = f" [{user_id}]" if user_id is not None else ""
+    return f"{safe_name}{uname}{uid}"
 
 
 @dp.message(CommandStart())
@@ -2287,10 +2300,11 @@ async def on_message(m: Message):
     text = m.text or m.caption or ""
     db.execute(
         """INSERT OR REPLACE INTO msgs
-           (conn_id, chat_id, msg_id, sender, text, mtype, file_id, sender_id, created_at)
-           VALUES (?,?,?,?,?,?,?,?,?)""",
+           (conn_id, chat_id, msg_id, sender, text, mtype, file_id, sender_id, sender_username, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?)""",
         (m.business_connection_id, m.chat.id, m.message_id,
-         m.from_user.full_name, text, mtype, file_id, m.from_user.id, int(time.time())),
+         m.from_user.full_name, text, mtype, file_id, m.from_user.id,
+          m.from_user.username or "", int(time.time())),
     )
     db.commit()
     log_event(m.business_connection_id, m.chat.id, m.from_user.full_name, "message")
@@ -2404,15 +2418,16 @@ async def on_delete(d: BusinessMessagesDeleted):
         return
     for msg_id in d.message_ids:
         row = db.execute(
-            "SELECT sender, text, mtype, file_id FROM msgs "
+            "SELECT sender, sender_username, sender_id, text, mtype, file_id FROM msgs "
             "WHERE conn_id=? AND chat_id=? AND msg_id=?",
             (d.business_connection_id, d.chat.id, msg_id),
         ).fetchone()
         if not row:
             continue
-        sender, text, mtype, file_id = row
+        sender, sender_username, sender_id, text, mtype, file_id = row
         lang = get_lang(owner_chat)
-        caption = (t("deleted", lang).format(name=sender) + f"\n\n{text}").strip()
+        sender_label = who_fields(sender, sender_username, sender_id)
+        caption = (t("deleted", lang).format(name=sender_label) + f"\n\n{text}").strip()
         if mtype and file_id:
             await send_media(owner_chat, mtype, file_id, caption)
         else:
