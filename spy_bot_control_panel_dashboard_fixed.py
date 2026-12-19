@@ -24,7 +24,7 @@ YouTube Shorts, Pinterest, Threads, Twitter/X или VK, бот скачивае
   /stats [ID]       — статистика по собеседникам: сколько сообщений,
                       правок и удалений. Без ID — по всем чатам сразу,
                       с ID — только по одному чату (ID из /contacts)
-  /mp3 <ссылка>     — скачивает музыку (YouTube, YouTube Music,
+  Текстовый запрос  — ищет разрешённый к скачиванию трек в Jamendo и сразу отправляет MP3.\n  /mp3 <ссылка>     — скачивает музыку (YouTube, YouTube Music,
                       SoundCloud, Spotify) и присылает как аудио.
                       Для Spotify ищет тот же трек на YouTube по
                       названию, так как сам Spotify защищён от скачивания.
@@ -2058,6 +2058,60 @@ async def admin_audit_log(m: Message):
         lines.append(f"• {fmt_date(ts)} — {html.escape(action)} {target or ''} {html.escape(details or '')}")
     await m.answer("\n".join(lines), parse_mode="HTML")
 
+async def search_jamendo_track(query: str) -> tuple[str, dict]:
+    """Ищет разрешённый к скачиванию трек в Jamendo и сохраняет MP3."""
+    client_id = os.environ.get("JAMENDO_CLIENT_ID", "").strip()
+    if not client_id:
+        raise RuntimeError("Не настроен JAMENDO_CLIENT_ID в переменных Railway.")
+    params = {
+        "client_id": client_id,
+        "format": "json",
+        "limit": 1,
+        "namesearch": query[:120],
+        "audioformat": "mp32",
+        "audiodlformat": "mp32",
+        "order": "popularity_total_desc",
+    }
+    timeout = aiohttp.ClientTimeout(total=45, connect=15)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get("https://api.jamendo.com/v3.0/tracks/", params=params) as resp:
+            resp.raise_for_status()
+            payload = await resp.json(content_type=None)
+        tracks = payload.get("results") or []
+        if not tracks:
+            raise LookupError("По этому запросу музыка не найдена в каталоге Jamendo.")
+        track = tracks[0]
+        if not track.get("audiodownload_allowed") or not track.get("audiodownload"):
+            raise LookupError("Для найденной композиции скачивание не разрешено автором.")
+        tmp_dir = tempfile.mkdtemp(prefix="jamendo_")
+        path = os.path.join(tmp_dir, "track.mp3")
+        try:
+            async with session.get(track["audiodownload"], allow_redirects=True) as resp:
+                resp.raise_for_status()
+                size = int(resp.headers.get("Content-Length") or 0)
+                if size and size > 45 * 1024 * 1024:
+                    raise ValueError("Файл слишком большой для отправки через бота.")
+                written = 0
+                with open(path, "wb") as out:
+                    async for chunk in resp.content.iter_chunked(64 * 1024):
+                        written += len(chunk)
+                        if written > 45 * 1024 * 1024:
+                            raise ValueError("Файл слишком большой для отправки через бота.")
+                        out.write(chunk)
+            if not os.path.isfile(path) or os.path.getsize(path) == 0:
+                raise FileNotFoundError("Музыкальный файл пуст.")
+            meta = {
+                "title": track.get("name") or "Без названия",
+                "author": track.get("artist_name") or "Неизвестный исполнитель",
+                "url": track.get("shareurl") or "https://www.jamendo.com/",
+                "license": track.get("license_ccurl") or "",
+            }
+            return path, meta
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+
+
 @dp.message(Command("mp3"))
 async def on_mp3(m: Message):
     register_user(m.from_user)
@@ -2262,6 +2316,51 @@ async def on_social_link(m: Message):
     if OWNER_ID is None or m.from_user.id != OWNER_ID:
         record_user_download(m.from_user.id, service=service)
     await status.delete()
+
+
+@dp.message(lambda m: m.text and not m.text.startswith("/") and not ANY_LINK_RE.search(m.text) and len(m.text.strip()) >= 2)
+async def on_music_search_text(m: Message):
+    """Любой обычный текст в личном чате трактуется как запрос музыки."""
+    if m.chat.type != "private":
+        return
+    register_user(m.from_user)
+    if not setting("mp3"):
+        return await m.answer("Поиск музыки временно отключён администратором.")
+    access_error = user_access_error(m.from_user.id, "mp3")
+    if access_error:
+        return await m.answer(access_error)
+    query = m.text.strip()
+    if len(query) > 120:
+        return await m.answer("Слишком длинный запрос. Напишите название песни или исполнителя короче.")
+    status = await m.answer("🔎 Ищу музыку…")
+    path = None
+    try:
+        path, meta = await search_jamendo_track(query)
+        caption = f"🎵 {meta['title']} — {meta['author']}\nИсточник: Jamendo"
+        if meta.get("url"):
+            caption += f"\n{meta['url']}"
+        if meta.get("license"):
+            caption += f"\nЛицензия: {meta['license']}"
+        await m.answer_audio(
+            FSInputFile(path),
+            title=meta["title"][:64],
+            performer=meta["author"][:64],
+            caption=caption[:1024],
+        )
+        record_service("Music search", True)
+        if OWNER_ID is None or m.from_user.id != OWNER_ID:
+            record_user_download(m.from_user.id, service="Music search")
+        await status.delete()
+    except LookupError as e:
+        record_service("Music search", False)
+        await status.edit_text(str(e))
+    except Exception as e:
+        record_service("Music search", False)
+        record_error("music_search", e)
+        await status.edit_text("Не удалось найти или отправить музыку. Проверьте настройку музыкального каталога и попробуйте ещё раз.")
+    finally:
+        if path:
+            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
 
 
 @dp.business_connection()
