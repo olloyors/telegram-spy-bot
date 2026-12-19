@@ -146,11 +146,15 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
         "outtmpl": os.path.join(tmp_dir, "%(id)s.%(ext)s"),
         "quiet": True,
         "no_warnings": True,
-        "noplaylist": True,  # не скачиваем длинные плейлисты
-        "socket_timeout": 15,
-        "retries": 2,
-        "fragment_retries": 2,
-        "concurrent_fragment_downloads": 4,
+        "noplaylist": True,
+        "socket_timeout": 30,
+        "retries": 5,
+        "fragment_retries": 5,
+        "extractor_retries": 3,
+        "file_access_retries": 3,
+        "http_chunk_size": 10 * 1024 * 1024,
+        "concurrent_fragment_downloads": 2,
+        "sleep_interval_requests": 1,
     }
     if YOUTUBE_RE.search(url):
         if quality_height:
@@ -165,18 +169,53 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
     loop = asyncio.get_event_loop()
 
     def _run():
-        with YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            if "entries" in info:
-                files = [ydl.prepare_filename(e) for e in info["entries"]]
-                # Для карусели берём метаданные из первого элемента или общие
-                meta = _extract_meta(info["entries"][0] if info["entries"] else info)
-                if not meta["author"]:
-                    meta["author"] = info.get("uploader") or info.get("uploader_id") or ""
+        last_error = None
+        # Несколько попыток с разными форматами повышают шанс скачать ролик,
+        # если источник не отдаёт выбранное качество или отдельную дорожку.
+        format_candidates = [opts.get("format")] if opts.get("format") else [None]
+        if YOUTUBE_RE.search(url):
+            if quality_height:
+                format_candidates = [
+                    f"bestvideo[height<={quality_height}]+bestaudio/best[height<={quality_height}]/best",
+                    f"best[height<={quality_height}]/best",
+                    "best",
+                ]
             else:
-                files = [ydl.prepare_filename(info)]
-                meta = _extract_meta(info)
-            return files, meta
+                format_candidates = [
+                    "best[height<=720]/best",
+                    "best",
+                ]
+        for attempt, fmt in enumerate(format_candidates, start=1):
+            attempt_opts = dict(opts)
+            if fmt:
+                attempt_opts["format"] = fmt
+            try:
+                with YoutubeDL(attempt_opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    entries = [e for e in info.get("entries", []) if e] if info.get("entries") else [info]
+                    files = []
+                    for entry in entries:
+                        # filepath учитывает фактическое имя после post-processing.
+                        candidate = entry.get("filepath") or ydl.prepare_filename(entry)
+                        if not os.path.isfile(candidate):
+                            requested = entry.get("requested_downloads") or []
+                            candidate = next((x.get("filepath") for x in requested
+                                              if x.get("filepath") and os.path.isfile(x["filepath"])),
+                                             candidate)
+                        if os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+                            files.append(candidate)
+                    if not files:
+                        raise FileNotFoundError("yt-dlp завершился без готового файла")
+                    meta = _extract_meta(entries[0])
+                    if not meta["author"]:
+                        meta["author"] = info.get("uploader") or info.get("uploader_id") or ""
+                    return files, meta
+            except Exception as exc:
+                last_error = exc
+                if attempt < len(format_candidates):
+                    logging.warning("Download attempt %s/%s failed: %s",
+                                    attempt, len(format_candidates), clean_error(exc))
+        raise last_error
 
     global ACTIVE_DOWNLOADS
     ACTIVE_DOWNLOADS += 1
@@ -241,8 +280,12 @@ async def download_audio(query_or_url: str) -> tuple[str, dict]:
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "socket_timeout": 15,
-        "retries": 2,
+        "socket_timeout": 30,
+        "retries": 5,
+        "fragment_retries": 5,
+        "extractor_retries": 3,
+        "file_access_retries": 3,
+        "sleep_interval_requests": 1,
         "format": "bestaudio/best",
         "postprocessors": [{
             "key": "FFmpegExtractAudio",
@@ -253,17 +296,35 @@ async def download_audio(query_or_url: str) -> tuple[str, dict]:
     loop = asyncio.get_event_loop()
 
     def _run():
-        with YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(query_or_url, download=True)
-            if "entries" in info:  # поисковый запрос возвращает список из 1
-                info = info["entries"][0]
-            base = ydl.prepare_filename(info)
-            mp3_path = os.path.splitext(base)[0] + ".mp3"
-            meta = {
-                "title": info.get("title") or "",
-                "author": info.get("uploader") or info.get("artist") or info.get("channel") or "",
-            }
-            return mp3_path, meta
+        last_error = None
+        for attempt in range(1, 4):
+            try:
+                with YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(query_or_url, download=True)
+                    if "entries" in info:
+                        info = next((entry for entry in info["entries"] if entry), None)
+                    if not info:
+                        raise ValueError("Источник не вернул аудиофайл")
+                    base = info.get("filepath") or ydl.prepare_filename(info)
+                    mp3_path = os.path.splitext(base)[0] + ".mp3"
+                    if not os.path.isfile(mp3_path) or os.path.getsize(mp3_path) == 0:
+                        # Некоторые источники сохраняют исходное расширение после обработки.
+                        candidates = [p for p in os.listdir(tmp_dir)
+                                      if p.lower().endswith(".mp3")]
+                        if candidates:
+                            mp3_path = os.path.join(tmp_dir, candidates[0])
+                    if not os.path.isfile(mp3_path) or os.path.getsize(mp3_path) == 0:
+                        raise FileNotFoundError("MP3 не создан после конвертации")
+                    meta = {
+                        "title": info.get("title") or "",
+                        "author": info.get("uploader") or info.get("artist") or info.get("channel") or "",
+                    }
+                    return mp3_path, meta
+            except Exception as exc:
+                last_error = exc
+                if attempt < 3:
+                    logging.warning("Audio attempt %s/3 failed: %s", attempt, clean_error(exc))
+        raise last_error
 
     global ACTIVE_DOWNLOADS
     ACTIVE_DOWNLOADS += 1
