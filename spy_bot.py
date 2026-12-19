@@ -1696,9 +1696,15 @@ async def admin_manager_callbacks(c: CallbackQuery):
         rows = db.execute("SELECT permission, enabled FROM admin_permissions WHERE user_id=?", (uid,)).fetchall()
         current = {key: bool(value) for key, value in rows}
         buttons = []
+        permission_row = []
         for key, label in ADMIN_PERMISSION_LABELS:
             enabled = current.get(key, True)
-            buttons.append([InlineKeyboardButton(text=f"{'🟢' if enabled else '⚪'} {label}", callback_data=f"adminmgr:toggle:{uid}:{key}")])
+            permission_row.append(InlineKeyboardButton(text=f"{'🟢' if enabled else '⚪'} {label}", callback_data=f"adminmgr:toggle:{uid}:{key}"))
+            if len(permission_row) == 2:
+                buttons.append(permission_row)
+                permission_row = []
+        if permission_row:
+            buttons.append(permission_row)
         buttons += [[InlineKeyboardButton(text="🗑 Отозвать доступ", callback_data=f"adminmgr:revoke:{uid}")],
                     [InlineKeyboardButton(text="⬅️ К списку", callback_data="panel:admins")]]
         await c.message.edit_text(f"🧑‍✈️ Настройка администратора <code>{uid}</code>\n\nНажимай на права, чтобы включать или отключать их.", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
@@ -1715,7 +1721,15 @@ async def admin_manager_callbacks(c: CallbackQuery):
         await c.answer("Право включено" if enabled else "Право отключено")
         rows = db.execute("SELECT permission, enabled FROM admin_permissions WHERE user_id=?", (uid,)).fetchall()
         current = {k: bool(v) for k, v in rows}
-        buttons = [[InlineKeyboardButton(text=f"{'🟢' if current.get(k, True) else '⚪'} {label}", callback_data=f"adminmgr:toggle:{uid}:{k}")] for k, label in ADMIN_PERMISSION_LABELS]
+        buttons = []
+        permission_row = []
+        for k, label in ADMIN_PERMISSION_LABELS:
+            permission_row.append(InlineKeyboardButton(text=f"{'🟢' if current.get(k, True) else '⚪'} {label}", callback_data=f"adminmgr:toggle:{uid}:{k}"))
+            if len(permission_row) == 2:
+                buttons.append(permission_row)
+                permission_row = []
+        if permission_row:
+            buttons.append(permission_row)
         buttons += [[InlineKeyboardButton(text="🗑 Отозвать доступ", callback_data=f"adminmgr:revoke:{uid}")],[InlineKeyboardButton(text="⬅️ К списку", callback_data="panel:admins")]]
         await c.message.edit_text(f"🧑‍✈️ Настройка администратора <code>{uid}</code>\n\nНажимай на права, чтобы включать или отключать их.", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
         return
