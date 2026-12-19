@@ -67,42 +67,45 @@ from yt_dlp import YoutubeDL
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
-# Локальная проверка тестового файла cookies.
-# Файл не публикуется в GitHub и не передаётся yt-dlp.
-COOKIE_TEST_FILE = "cookies.txt"
+# Cookies читаются только из локального файла или заданного пути.
+# Секреты не хранятся в GitHub и не выводятся в логи.
+COOKIE_FILE = os.getenv("YTDLP_COOKIE_FILE", "m.youtube.com_cookies.txt")
+COOKIE_CANDIDATES = (
+    COOKIE_FILE,
+    "/data/m.youtube.com_cookies.txt",
+    "/data/cookies.txt",
+    "cookies.txt",
+)
 
 
-def check_local_cookie_file(path: str = COOKIE_TEST_FILE) -> tuple[bool, int]:
-    """Проверяет только наличие и структуру Netscape-файла; значения не выводит."""
-    if not os.path.isfile(path):
-        return False, 0
-
-    valid_rows = 0
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as cookie_file:
-            for raw_line in cookie_file:
-                line = raw_line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                # В Netscape cookie file запись содержит семь полей.
-                if len(line.split("\t")) == 7:
-                    valid_rows += 1
-    except OSError:
-        return False, 0
-
-    return True, valid_rows
-
-
-# Покупатель кладёт собственный Netscape cookies-файл рядом со скриптом.
-# Сам файл cookies.txt исключён из Git и не должен публиковаться.
-COOKIE_FILE = os.getenv("YTDLP_COOKIE_FILE", "cookies.txt")
+def check_local_cookie_file(path: str | None = None) -> tuple[bool, int]:
+    """Проверяет наличие и структуру Netscape-файла, не раскрывая его значения."""
+    candidates = (path,) if path else COOKIE_CANDIDATES
+    for candidate in candidates:
+        if not candidate or not os.path.isfile(candidate):
+            continue
+        valid_rows = 0
+        try:
+            with open(candidate, "r", encoding="utf-8", errors="replace") as cookie_file:
+                for raw_line in cookie_file:
+                    line = raw_line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if len(line.split("\\t")) == 7:
+                        valid_rows += 1
+        except OSError:
+            continue
+        return True, valid_rows
+    return False, 0
 
 
 def _with_local_cookies(options: dict) -> dict:
-    """Подключает локальный файл cookies, если покупатель его добавил."""
+    """Подключает первый найденный непустой локальный Netscape cookies-файл."""
     configured = dict(options)
-    if os.path.isfile(COOKIE_FILE) and os.path.getsize(COOKIE_FILE) > 0:
-        configured["cookiefile"] = COOKIE_FILE
+    for candidate in COOKIE_CANDIDATES:
+        if candidate and os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+            configured["cookiefile"] = candidate
+            break
     return configured
 
 
