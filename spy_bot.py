@@ -1480,6 +1480,32 @@ def panel_keyboard():
         [InlineKeyboardButton(text="📤 Экспорт истории", callback_data="panel:export")],
     ])
 
+def admin_panel_keyboard(user_id: int):
+    """Отдельная панель: администратор видит только назначенные ему разделы."""
+    sections = [
+        ("users", "👥 Пользователи", "panel:users"),
+        ("search", "🔎 Поиск", "panel:search"),
+        ("broadcast", "📣 Рассылка", "panel:broadcast"),
+        ("subscriptions", "💎 Подписки", "panel:subscriptions"),
+        ("blacklist", "🚫 Чёрный список", "panel:blacklist"),
+        ("spam", "🛡 Антиспам", "panel:spam"),
+        ("analytics", "📊 Аналитика", "panel:analytics"),
+        ("server", "🖥 Сервер и ошибки", "panel:server"),
+        ("audit", "🧾 Журнал действий", "panel:audit"),
+        ("features", "🧩 Функции", "panel:features"),
+        ("storage", "💾 Хранилище", "panel:storage"),
+        ("settings", "⚙️ Настройки", "panel:settings"),
+        ("history", "🗂 История", "panel:history"),
+        ("export", "📤 Экспорт истории", "panel:export"),
+    ]
+    rows = [
+        [InlineKeyboardButton(text=label, callback_data=callback)]
+        for permission, label, callback in sections
+        if permission in admin_permissions(user_id)
+    ]
+    rows.append([InlineKeyboardButton(text="🔄 Обновить", callback_data="panel:home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
 
 def features_keyboard():
     names = [
@@ -1504,7 +1530,10 @@ def features_keyboard():
 async def on_panel(m: Message):
     if not has_permission(m.from_user.id, "panel"):
         return await m.answer("⛔ Доступ запрещён.")
-    await m.answer("🛠 Панель управления", reply_markup=panel_keyboard())
+    if is_owner(m.from_user.id):
+        await m.answer("🛠 Панель управления владельца", reply_markup=panel_keyboard())
+    else:
+        await m.answer("👮 Панель администратора", reply_markup=admin_panel_keyboard(m.from_user.id))
 
 
 @dp.callback_query(F.data.startswith("panel:"))
@@ -1524,6 +1553,7 @@ async def panel_action(c: CallbackQuery):
     panel_permissions = {
         "home": "panel", "settings": "settings", "language": "settings",
         "features": "features", "storage": "storage", "users": "users",
+        "history": "history",
         "search": "search", "broadcast": "broadcast", "subscriptions": "subscriptions",
         "blacklist": "blacklist", "banhelp": "blacklist", "spam": "spam",
         "analytics": "analytics", "server": "server", "audit": "audit",
@@ -1535,7 +1565,20 @@ async def panel_action(c: CallbackQuery):
         return await c.answer("Недостаточно прав для этого раздела.", show_alert=True)
     lang = get_lang(c.message.chat.id)
     if action == "home":
-        await c.message.edit_text("🛠 Панель управления", reply_markup=panel_keyboard())
+        if is_owner(c.from_user.id):
+            await c.message.edit_text("🛠 Панель управления владельца", reply_markup=panel_keyboard())
+        else:
+            await c.message.edit_text("👮 Панель администратора", reply_markup=admin_panel_keyboard(c.from_user.id))
+    elif action == "history":
+        await c.message.edit_text(
+            "🗂 Управление историей\\n\\n<code>/contacts</code> — список контактов\\n"
+            "<code>/history ID</code> — история выбранного чата\\n"
+            "<code>/search слово</code> — поиск по истории",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]
+            ]),
+        )
     elif action == "settings":
         await c.message.edit_text("⚙️ Настройки бота", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🌐 Выбрать язык", callback_data="panel:language")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
     elif action == "language":
