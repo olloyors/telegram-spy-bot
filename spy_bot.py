@@ -264,36 +264,52 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
                     "bv*[height<=720]+ba/b[height<=720]/b",
                     "b[height<=720]",
                 ]
+        is_instagram = bool(INSTAGRAM_RE.search(url))
         for attempt, fmt in enumerate(format_candidates, start=1):
             attempt_opts = dict(opts)
             if fmt:
                 attempt_opts["format"] = fmt
-            try:
-                with YoutubeDL(_with_platform_cookies(attempt_opts, url)) as ydl:
-                    info = ydl.extract_info(url, download=True)
-                    entries = [e for e in info.get("entries", []) if e] if info.get("entries") else [info]
-                    files = []
-                    for entry in entries:
-                        # filepath учитывает фактическое имя после post-processing.
-                        candidate = entry.get("filepath") or ydl.prepare_filename(entry)
-                        if not os.path.isfile(candidate):
-                            requested = entry.get("requested_downloads") or []
-                            candidate = next((x.get("filepath") for x in requested
-                                              if x.get("filepath") and os.path.isfile(x["filepath"])),
-                                             candidate)
-                        if os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
-                            files.append(candidate)
-                    if not files:
-                        raise FileNotFoundError("yt-dlp завершился без готового файла")
-                    meta = _extract_meta(entries[0])
-                    if not meta["author"]:
-                        meta["author"] = info.get("uploader") or info.get("uploader_id") or ""
-                    return files, meta
-            except Exception as exc:
-                last_error = exc
-                if attempt < len(format_candidates):
-                    logging.warning("YouTube format attempt %s/%s (%s) failed: %s",
-                                    attempt, len(format_candidates), fmt or "default", clean_error(exc))
+
+            # Только Instagram: сначала пробуем публичную загрузку без cookies,
+            # затем повторяем с отдельным Instagram cookies-файлом.
+            if is_instagram:
+                public_opts = dict(attempt_opts)
+                public_opts.pop("cookiefile", None)
+                cookie_attempts = [("without cookies", public_opts),
+                                   ("with Instagram cookies", _with_platform_cookies(attempt_opts, url))]
+            else:
+                cookie_attempts = [("existing cookie handling", _with_platform_cookies(attempt_opts, url))]
+
+            for cookie_label, download_opts in cookie_attempts:
+                try:
+                    with YoutubeDL(download_opts) as ydl:
+                        info = ydl.extract_info(url, download=True)
+                        entries = [e for e in info.get("entries", []) if e] if info.get("entries") else [info]
+                        files = []
+                        for entry in entries:
+                            # filepath учитывает фактическое имя после post-processing.
+                            candidate = entry.get("filepath") or ydl.prepare_filename(entry)
+                            if not os.path.isfile(candidate):
+                                requested = entry.get("requested_downloads") or []
+                                candidate = next((x.get("filepath") for x in requested
+                                                  if x.get("filepath") and os.path.isfile(x["filepath"])),
+                                                 candidate)
+                            if os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+                                files.append(candidate)
+                        if not files:
+                            raise FileNotFoundError("yt-dlp завершился без готового файла")
+                        meta = _extract_meta(entries[0])
+                        if not meta["author"]:
+                            meta["author"] = info.get("uploader") or info.get("uploader_id") or ""
+                        return files, meta
+                except Exception as exc:
+                    last_error = exc
+                    logging.warning("Download attempt %s/%s (%s; %s) failed: %s",
+                                    attempt, len(format_candidates), cookie_label, fmt or "default",
+                                    clean_error(exc))
+                    # Для Instagram после публичной ошибки пробуем авторизованный вариант.
+                    if not is_instagram:
+                        break
         raise last_error
 
     global ACTIVE_DOWNLOADS
