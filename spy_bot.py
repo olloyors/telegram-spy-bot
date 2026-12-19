@@ -1148,7 +1148,7 @@ VIDEO_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".avi")
 
 
 async def send_downloaded_file(target, path: str, caption: str | None):
-    """Отправляет видео как встроенное видео; WebM предварительно конвертирует в MP4."""
+    """Отправляет видео как встроенное видео; при необходимости сжимает до лимита Telegram."""
     if isinstance(target, Message):
         send_video = target.answer_video
         send_photo = target.answer_photo
@@ -1160,27 +1160,48 @@ async def send_downloaded_file(target, path: str, caption: str | None):
         send_document = lambda file, caption=None: bot_.send_document(chat_id, file, caption=caption)
 
     lower_path = path.lower()
-    if lower_path.endswith(".webm"):
-        mp4_path = os.path.splitext(path)[0] + ".mp4"
+    is_video = lower_path.endswith(VIDEO_EXTS)
+    # Telegram Bot API cloud upload limit is 50 MB. Leave headroom for multipart overhead.
+    max_upload_bytes = 45 * 1024 * 1024
+    needs_transcode = is_video and (
+        lower_path.endswith(".webm") or os.path.getsize(path) > max_upload_bytes
+    )
+
+    if needs_transcode:
+        mp4_path = os.path.splitext(path)[0] + "_telegram.mp4"
         try:
+            probe = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                 "-of", "default=noprint_wrappers=1:nokey=1", path],
+                check=True, capture_output=True, text=True, timeout=30,
+            )
+            duration = max(float(probe.stdout.strip()), 1.0)
+            target_bytes = 44 * 1024 * 1024
+            audio_kbps = 96
+            total_kbps = (target_bytes * 8 / duration) / 1000
+            video_kbps = max(120, int((total_kbps - audio_kbps) * 0.92))
             subprocess.run(
                 [
                     "ffmpeg", "-y", "-i", path,
                     "-vf", "scale='min(1280,iw)':-2",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                    "-c:a", "aac", "-b:a", "128k",
+                    "-c:v", "libx264", "-preset", "veryfast",
+                    "-b:v", f"{video_kbps}k", "-maxrate", f"{video_kbps}k",
+                    "-bufsize", f"{video_kbps * 2}k",
+                    "-c:a", "aac", "-b:a", f"{audio_kbps}k",
                     "-movflags", "+faststart", mp4_path,
                 ],
                 check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                timeout=600,
+                timeout=900,
             )
-            if os.path.isfile(mp4_path) and os.path.getsize(mp4_path) > 0:
+            if os.path.isfile(mp4_path) and 0 < os.path.getsize(mp4_path) <= max_upload_bytes:
                 await send_video(FSInputFile(mp4_path), caption=caption)
                 return
-        except (OSError, subprocess.SubprocessError) as exc:
-            logging.warning("WebM-to-MP4 conversion failed: %s", clean_error(exc))
+            logging.warning("Compressed video still exceeds Telegram upload limit; size=%s",
+                            os.path.getsize(mp4_path) if os.path.isfile(mp4_path) else 0)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            logging.warning("Video compression failed: %s", clean_error(exc))
 
-    if lower_path.endswith(VIDEO_EXTS):
+    if is_video:
         await send_video(FSInputFile(path), caption=caption)
         return
 
