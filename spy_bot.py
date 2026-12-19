@@ -736,6 +736,87 @@ def is_owner(user_id: int) -> bool:
     return row is not None
 
 
+ADMIN_PERMISSIONS = {"panel","users","broadcast","subscriptions","blacklist","spam","analytics","server","audit","features","storage","settings","history","search","export","limits"}
+db.execute("""CREATE TABLE IF NOT EXISTS bot_admins (user_id INTEGER PRIMARY KEY, username TEXT, permissions TEXT NOT NULL DEFAULT '[]', added_by INTEGER NOT NULL, added_at INTEGER NOT NULL)""")
+db.commit()
+
+def admin_permissions(user_id: int) -> set[str]:
+    import json
+    row=db.execute("SELECT permissions FROM bot_admins WHERE user_id=?",(user_id,)).fetchone()
+    try: return set(json.loads(row[0] or "[]")) & ADMIN_PERMISSIONS if row else set()
+    except Exception: return set()
+
+def has_permission(user_id: int, permission: str) -> bool:
+    return is_owner(user_id) or permission in admin_permissions(user_id)
+
+def admin_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Добавить администратора",callback_data="admins:add_help")],
+        [InlineKeyboardButton(text="📋 Список администраторов",callback_data="admins:list")],
+        [InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]])
+
+@dp.message(Command("admins"))
+async def manage_admins_command(m: Message):
+    if not is_owner(m.from_user.id): return await m.answer("⛔ Только владелец может управлять администраторами.")
+    await m.answer("👮 Администраторы\\nДобавить: /admin_add @username или /admin_add ID\\nПрава: /admin_rights ID users,broadcast,history\\nУдалить: /admin_remove ID\\nДоступные права: "+", ".join(sorted(ADMIN_PERMISSIONS)),reply_markup=admin_keyboard())
+
+@dp.message(Command("admin_add"))
+async def admin_add_command(m: Message):
+    if not is_owner(m.from_user.id): return await m.answer("⛔ Только владелец может назначать администраторов.")
+    parts=(m.text or "").split(maxsplit=1)
+    if len(parts)<2: return await m.answer("Формат: /admin_add @username или /admin_add TELEGRAM_ID")
+    target=parts[1].strip()
+    try:
+        if target.lstrip("@").isdigit(): user_id=int(target.lstrip("@")); username=""
+        else:
+            chat=await bot.get_chat(target if target.startswith("@") else "@"+target)
+            if chat.type!="private": return await m.answer("Нужен личный аккаунт Telegram.")
+            user_id=chat.id; username=chat.username or target.lstrip("@")
+    except Exception:
+        return await m.answer("Не удалось разрешить username. Пользователь должен открыть чат с ботом; иначе используй числовой Telegram ID.")
+    if is_owner(user_id): return await m.answer("Этот пользователь уже владелец.")
+    db.execute("INSERT INTO bot_admins(user_id,username,permissions,added_by,added_at) VALUES(?,?,'[]',?,?) ON CONFLICT(user_id) DO UPDATE SET username=excluded.username",(user_id,username,m.from_user.id,int(time.time())))
+    db.commit(); audit("admin_add",user_id,"Добавлен администратор")
+    await m.answer(f"✅ Добавлен администратор. ID: <code>{user_id}</code>\\nВыдай права: /admin_rights {user_id} users,broadcast",parse_mode="HTML")
+
+@dp.message(Command("admin_remove"))
+async def admin_remove_command(m: Message):
+    if not is_owner(m.from_user.id): return await m.answer("⛔ Только владелец может удалять администраторов.")
+    p=(m.text or "").split(maxsplit=1)
+    if len(p)<2 or not p[1].isdigit(): return await m.answer("Формат: /admin_remove TELEGRAM_ID")
+    uid=int(p[1]); db.execute("DELETE FROM bot_admins WHERE user_id=?",(uid,)); db.commit(); audit("admin_remove",uid,"Доступ отозван")
+    await m.answer(f"✅ Доступ {uid} отозван.")
+
+@dp.message(Command("admin_rights"))
+async def admin_rights_command(m: Message):
+    if not is_owner(m.from_user.id): return await m.answer("⛔ Только владелец может менять права.")
+    p=(m.text or "").split(maxsplit=2)
+    if len(p)<3 or not p[1].isdigit(): return await m.answer("Формат: /admin_rights ID users,broadcast\\nДля снятия всех прав: /admin_rights ID none")
+    uid=int(p[1]); raw=p[2].strip().lower(); rights=set() if raw=="none" else {x.strip() for x in raw.split(",") if x.strip()}
+    invalid=rights-ADMIN_PERMISSIONS
+    if invalid: return await m.answer("Неизвестные права: "+", ".join(sorted(invalid))+"\\nДопустимые: "+", ".join(sorted(ADMIN_PERMISSIONS)))
+    if not db.execute("SELECT 1 FROM bot_admins WHERE user_id=?",(uid,)).fetchone(): return await m.answer("Администратор не найден.")
+    import json
+    db.execute("UPDATE bot_admins SET permissions=? WHERE user_id=?",(json.dumps(sorted(rights)),uid)); db.commit(); audit("admin_rights",uid,",".join(sorted(rights)) or "none")
+    await m.answer("✅ Права сохранены: "+(", ".join(sorted(rights)) if rights else "нет активных прав"))
+
+@dp.callback_query(F.data.startswith("admins:"))
+async def admins_callback(c: CallbackQuery):
+    if not is_owner(c.from_user.id): return await c.answer("Только владелец.",show_alert=True)
+    action=c.data.split(":",1)[1]
+    if action=="add_help":
+        await c.message.edit_text("Добавить: /admin_add @username или /admin_add ID\\nПрава: /admin_rights ID users,broadcast,history\\nУдалить: /admin_remove ID",reply_markup=admin_keyboard())
+    elif action=="list":
+        rows=db.execute("SELECT user_id,username,permissions FROM bot_admins ORDER BY added_at DESC").fetchall()
+        import json
+        lines=[]
+        for uid,username,raw in rows:
+            try: rights=", ".join(json.loads(raw or "[]")) or "нет прав"
+            except Exception: rights="ошибка данных"
+            lines.append(f"• <code>{uid}</code> @{html.escape(username or 'без username')}\\n  Права: {html.escape(rights)}")
+        await c.message.edit_text("👮 Администраторы\\n\\n"+("\\n".join(lines) if lines else "Список пуст."),parse_mode="HTML",reply_markup=admin_keyboard())
+    await c.answer()
+
 def merge_imported_database(source_path: str) -> tuple[str, dict]:
     """Проверяет резервную SQLite-базу и безопасно объединяет старые записи."""
     source = sqlite3.connect(source_path)
@@ -1380,7 +1461,7 @@ def panel_keyboard():
         [InlineKeyboardButton(text="📣 Рассылка", callback_data="panel:broadcast"), InlineKeyboardButton(text="💎 Подписки", callback_data="panel:subscriptions")],
         [InlineKeyboardButton(text="🚫 Чёрный список", callback_data="panel:blacklist"), InlineKeyboardButton(text="🛡 Антиспам", callback_data="panel:spam")],
         [InlineKeyboardButton(text="📊 Аналитика", callback_data="panel:analytics"), InlineKeyboardButton(text="🖥 Сервер и ошибки", callback_data="panel:server")],
-        [InlineKeyboardButton(text="🧾 Журнал действий", callback_data="panel:audit")],
+        [InlineKeyboardButton(text="🧾 Журнал действий", callback_data="panel:audit")],\n        [InlineKeyboardButton(text="👮 Администраторы", callback_data="panel:admins")],
         [InlineKeyboardButton(text="🧩 Функции", callback_data="panel:features"), InlineKeyboardButton(text="💾 Хранилище", callback_data="panel:storage")],
         [InlineKeyboardButton(text="⚙️ Настройки", callback_data="panel:settings"), InlineKeyboardButton(text="🌐 Язык", callback_data="panel:language")],
         [InlineKeyboardButton(text="📤 Экспорт истории", callback_data="panel:export")],
