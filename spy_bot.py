@@ -766,14 +766,14 @@ async def admin_add_command(m: Message):
     parts=(m.text or "").split(maxsplit=1)
     if len(parts)<2: return await m.answer("Формат: /admin_add @username или /admin_add TELEGRAM_ID")
     target=parts[1].strip()
-    try:
-        if target.lstrip("@").isdigit(): user_id=int(target.lstrip("@")); username=""
-        else:
-            chat=await bot.get_chat(target if target.startswith("@") else "@"+target)
-            if chat.type!="private": return await m.answer("Нужен личный аккаунт Telegram.")
-            user_id=chat.id; username=chat.username or target.lstrip("@")
-    except Exception:
-        return await m.answer("Не удалось разрешить username. Пользователь должен открыть чат с ботом; иначе используй числовой Telegram ID.")
+    if target.lstrip("@").isdigit():
+        user_id=int(target.lstrip("@")); username=""
+    else:
+        username=target.lstrip("@").casefold()
+        known=db.execute("SELECT user_id,username FROM user_profiles WHERE lower(username)=?",(username,)).fetchone()
+        if not known:
+            return await m.answer("Не могу определить личный Telegram ID по username: Telegram Bot API не раскрывает ID произвольных пользователей. Пусть пользователь сначала нажмёт /start у бота, затем повтори /admin_add @username; либо используй числовой ID.")
+        user_id=int(known[0]); username=known[1] or username
     if is_owner(user_id): return await m.answer("Этот пользователь уже владелец.")
     db.execute("INSERT INTO bot_admins(user_id,username,permissions,added_by,added_at) VALUES(?,?,'[]',?,?) ON CONFLICT(user_id) DO UPDATE SET username=excluded.username",(user_id,username,m.from_user.id,int(time.time())))
     db.commit(); audit("admin_add",user_id,"Добавлен администратор")
