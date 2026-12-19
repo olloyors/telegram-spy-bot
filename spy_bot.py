@@ -61,6 +61,7 @@ from aiogram.types import (
     BusinessMessagesDeleted,
     CallbackQuery,
     FSInputFile,
+    ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
@@ -1436,12 +1437,15 @@ async def on_panel(m: Message):
     await m.answer("🛠 Панель управления", reply_markup=panel_keyboard())
 
 
+_pending_admin_add: set[int] = set()
+
+
 @dp.callback_query(F.data.startswith("panel:"))
 async def panel_action(c: CallbackQuery):
     if not is_admin(c.from_user.id):
         return await c.answer("Доступ запрещён", show_alert=True)
     action = c.data.split(":",1)[1]
-    if action in {"admins", "export"} and not is_owner(c.from_user.id):
+    if action in {"admins", "export", "admin_add"} and not is_owner(c.from_user.id):
         return await c.answer("Это действие доступно только владельцу.", show_alert=True)
     # Сразу закрываем индикатор ожидания Telegram после нажатия кнопки.
     await c.answer()
@@ -1452,8 +1456,10 @@ async def panel_action(c: CallbackQuery):
         lines += [f"• <code>{uid}</code> — добавлен {fmt_date(created)} (добавил {added})" for uid, added, created in rows]
         if not rows:
             lines.append("Дополнительных администраторов пока нет.")
-        lines += ["", "Добавить: <code>/admin_add USER_ID</code>", "Удалить: <code>/admin_remove USER_ID</code>", "Список: <code>/admins</code>"]
-        await c.message.edit_text("\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Обновить", callback_data="panel:admins")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
+        await c.message.edit_text("\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="➕ Выдать права администратора", callback_data="panel:admin_add")],[InlineKeyboardButton(text="🔄 Обновить", callback_data="panel:admins")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
+    elif action == "admin_add":
+        _pending_admin_add.add(c.from_user.id)
+        await c.message.answer("Отправьте Telegram ID пользователя, которому нужно выдать права администратора:", reply_markup=ForceReply(selective=True))
     elif action == "home":
         await c.message.edit_text("🛠 Панель управления", reply_markup=panel_keyboard())
     elif action == "settings":
@@ -1553,6 +1559,28 @@ async def panel_action(c: CallbackQuery):
         data = io.BytesIO(buf.getvalue().encode("utf-8-sig")); data.name = "message_history.csv"
         await bot.send_document(c.message.chat.id, FSInputFile(data, filename="message_history.csv"), caption=f"Экспорт истории: {len(rows)} записей")
 
+
+
+@dp.message(F.reply_to_message, F.text, lambda m: bool(m.from_user and m.from_user.id in _pending_admin_add))
+async def admin_add_from_button(m: Message):
+    owner_id = m.from_user.id
+    if not is_owner(owner_id):
+        _pending_admin_add.discard(owner_id)
+        return await m.answer("⛔ Доступ запрещён.")
+    raw_id = (m.text or "").strip()
+    if not raw_id.isdigit() or int(raw_id) <= 0:
+        return await m.answer("Нужен числовой Telegram ID. Нажмите кнопку добавления и попробуйте снова.")
+    uid = int(raw_id)
+    if is_owner(uid):
+        return await m.answer("Это ID владельца. Его нельзя добавлять как отдельного администратора.")
+    cur = db.execute("INSERT OR IGNORE INTO bot_admins(user_id, added_by, created_at) VALUES (?,?,?)", (uid, owner_id, int(time.time())))
+    db.commit()
+    _pending_admin_add.discard(owner_id)
+    if cur.rowcount:
+        audit("admin_add", uid, f"added_by={owner_id}")
+        await m.answer(f"✅ Пользователю <code>{uid}</code> выданы права администратора.", parse_mode="HTML")
+    else:
+        await m.answer(f"ℹ️ Пользователь <code>{uid}</code> уже является администратором.", parse_mode="HTML")
 
 
 @dp.message(Command("admins"))
