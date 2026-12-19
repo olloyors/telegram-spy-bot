@@ -861,18 +861,18 @@ TEXTS = {
         "ru": (
             "Добро пожаловать! 👋\\n"
             "🤖 Ваш помощник для переписок, загрузки медиа и музыки.\\n\\n"
-            "🕵️‍♂️ <b>Контроль переписки</b>\\n"
+            "🕵️‍♂️ Контроль переписки\\n"
             "• Уведомляет, если собеседник редактирует или удаляет сообщение.\\n"
             "• Сохраняет текст и медиа удалённых сообщений и присылает их вам.\\n\\n"
-            "📥 <b>Загрузка медиа по ссылке</b>\\n"
+            "📥 Загрузка медиа по ссылке\\n"
             "Отправьте ссылку — бот попробует скачать фото и видео с Instagram, TikTok, YouTube, Pinterest, Threads, X (Twitter) или VK.\\n"
             "• Поддерживаются публикации и подборки Instagram.\\n"
             "• Для YouTube можно выбрать доступное качество до 720p или скачать только аудио.\\n\\n"
-            "🎵 <b>Музыка</b>\\n"
+            "🎵 Музыка\\n"
             "• Отправьте название песни или исполнителя — получите варианты для выбора.\\n"
             "• Команда /mp3 со ссылкой скачивает аудио с YouTube, YouTube Music и SoundCloud.\\n"
             "• Для Spotify бот находит соответствующий трек на YouTube.\\n\\n"
-            "💡 <b>Как пользоваться</b>\\n"
+            "💡 Как пользоваться\\n"
             "• Для загрузки просто отправьте боту ссылку.\\n"
             "• Для поиска музыки напишите название трека.\\n"
             "• Для подключения к перепискам нажмите «🔌 Подключить», выберите «Автоматизация чатов» и укажите: @{username}"
@@ -880,18 +880,18 @@ TEXTS = {
         "uz": (
             "Xush kelibsiz! 👋\\n"
             "🤖 Yozishmalar, media va musiqa uchun yordamchingiz.\\n\\n"
-            "🕵️‍♂️ <b>Yozishmalar nazorati</b>\\n"
+            "🕵️‍♂️ Yozishmalar nazorati\\n"
             "• Suhbatdoshingiz xabarni tahrirlasa yoki o‘chirsa, sizga xabar beradi.\\n"
             "• O‘chirilgan xabarlarning matni va mediasini saqlab, sizga yuboradi.\\n\\n"
-            "📥 <b>Havola orqali media yuklab olish</b>\\n"
+            "📥 Havola orqali media yuklab olish\\n"
             "Havolani yuboring — bot Instagram, TikTok, YouTube, Pinterest, Threads, X (Twitter) yoki VK dan foto va videolarni yuklab olishga harakat qiladi.\\n"
             "• Instagram postlari va to‘plamlari qo‘llab-quvvatlanadi.\\n"
             "• YouTube uchun 720p gacha sifatni tanlash yoki faqat audioni yuklab olish mumkin.\\n\\n"
-            "🎵 <b>Musiqa</b>\\n"
+            "🎵 Musiqa\\n"
             "• Qo‘shiq yoki ijrochi nomini yuboring — tanlash uchun natijalar chiqadi.\\n"
             "• /mp3 buyrug‘i orqali YouTube, YouTube Music va SoundCloud havolasidan audio yuklab oling.\\n"
             "• Spotify havolasi bo‘yicha bot shu trekni YouTube’dan qidiradi.\\n\\n"
-            "💡 <b>Foydalanish</b>\\n"
+            "💡 Foydalanish\\n"
             "• Media yuklash uchun havolani botga yuboring.\\n"
             "• Musiqa qidirish uchun trek nomini yozing.\\n"
             "• Yozishmalarga ulash uchun «🔌 Ulash» tugmasini bosing, «Chatlarni avtomatlashtirish»ni tanlang va kiriting: @{username}"
@@ -899,18 +899,18 @@ TEXTS = {
         "en": (
             "Welcome! 👋\\n"
             "🤖 Your assistant for chats, media downloads and music.\\n\\n"
-            "🕵️‍♂️ <b>Chat monitoring</b>\\n"
+            "🕵️‍♂️ Chat monitoring\\n"
             "• Notifies you when someone edits or deletes a message.\\n"
             "• Saves the text and media of deleted messages and sends them to you.\\n\\n"
-            "📥 <b>Media downloads</b>\\n"
+            "📥 Media downloads\\n"
             "Send a link and the bot will try to download photos and videos from Instagram, TikTok, YouTube, Pinterest, Threads, X (Twitter) or VK.\\n"
             "• Instagram posts and collections are supported.\\n"
             "• For YouTube, choose an available quality up to 720p or download audio only.\\n\\n"
-            "🎵 <b>Music</b>\\n"
+            "🎵 Music\\n"
             "• Send a song or artist name to get selectable results.\\n"
             "• Use /mp3 with a YouTube, YouTube Music or SoundCloud link to download audio.\\n"
             "• For Spotify links, the bot searches for the matching track on YouTube.\\n\\n"
-            "💡 <b>How to use</b>\\n"
+            "💡 How to use\\n"
             "• Send a link to download media.\\n"
             "• Type a track name to search for music.\\n"
             "• To connect chats, tap «🔌 Connect», choose «Chatbots» and enter: @{username}"
@@ -1375,9 +1375,9 @@ async def panel_action(c: CallbackQuery):
             for uid, name, username, plan, limit, blocked, mp3, used in rows
         ]
         help_text = (
-            "👥 <b>Управление пользователями</b>\n\n"
+            "👥 Управление пользователями\n\n"
             + ("\n".join(lines) if lines else "Пользователей пока нет.")
-            + "\n\n⚙️ <b>Команды администратора</b>\n"
+            + "\n\n⚙️ Команды администратора\n"
             "<code>/users</code> — список пользователей\n"
             "<code>/limit ID ЧИСЛО</code> — дневной лимит\n"
             "<code>/plan ID free|premium|vip</code> — тариф\n"
@@ -1393,14 +1393,14 @@ async def panel_action(c: CallbackQuery):
             ]
         ))
     elif action == "search":
-        await c.message.edit_text("🔎 <b>Поиск пользователя</b>\n\n<code>/searchuser имя</code>\n<code>/searchuser @username</code>\n<code>/searchuser 123456789</code>\n\nКарточка: <code>/user ID</code>", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="👥 Пользователи", callback_data="panel:users")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
+        await c.message.edit_text("🔎 Поиск пользователя\n\n<code>/searchuser имя</code>\n<code>/searchuser @username</code>\n<code>/searchuser 123456789</code>\n\nКарточка: <code>/user ID</code>", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="👥 Пользователи", callback_data="panel:users")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
     elif action == "broadcast":
-        await c.message.edit_text("📣 <b>Рассылка всем зарегистрированным пользователям</b>\n\nОтправь отдельным сообщением:\n<code>/broadcast Текст сообщения</code>\n\nПолучатели — только пользователи, которые нажали /start. Business-контакты исключены.", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
+        await c.message.edit_text("📣 Рассылка всем зарегистрированным пользователям\n\nОтправь отдельным сообщением:\n<code>/broadcast Текст сообщения</code>\n\nПолучатели — только пользователи, которые нажали /start. Business-контакты исключены.", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
     elif action == "subscriptions":
-        await c.message.edit_text("💎 <b>Управление подписками</b>\n\n<code>/plan ID free 30</code> — Free на 30 дней\n<code>/plan ID premium 30</code> — Premium на 30 дней\n<code>/plan ID vip 30</code> — VIP на 30 дней\n<code>/unlimited ID</code> — безлимит без срока\n<code>/user ID</code> — карточка и срок действия.\nЕсли дни не указаны, тариф назначается без срока.", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔎 Поиск", callback_data="panel:search")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
+        await c.message.edit_text("💎 Управление подписками\n\n<code>/plan ID free 30</code> — Free на 30 дней\n<code>/plan ID premium 30</code> — Premium на 30 дней\n<code>/plan ID vip 30</code> — VIP на 30 дней\n<code>/unlimited ID</code> — безлимит без срока\n<code>/user ID</code> — карточка и срок действия.\nЕсли дни не указаны, тариф назначается без срока.", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔎 Поиск", callback_data="panel:search")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
     elif action == "blacklist":
         blocked = db.execute("SELECT l.user_id,COALESCE(p.first_name,''),COALESCE(p.username,'') FROM user_limits l LEFT JOIN user_profiles p ON p.user_id=l.user_id WHERE l.blocked=1 ORDER BY l.user_id LIMIT 30").fetchall()
-        lines=["🚫 <b>Чёрный список</b>",""]
+        lines=["🚫 Чёрный список",""]
         buttons=[]
         for uid,name,username in blocked:
             label='@'+username if username else (name or 'Без имени')
@@ -1413,24 +1413,24 @@ async def panel_action(c: CallbackQuery):
         await c.message.edit_text("🚫 Блокировка: <code>/ban USER_ID</code>\nРазблокировка: <code>/unban USER_ID</code>",parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🚫 Чёрный список",callback_data="panel:blacklist")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
     elif action == "spam":
         enabled=setting("spam_protection",True)
-        await c.message.edit_text("🛡 <b>Защита от спама</b>\n\nСтатус: <b>"+('Включена' if enabled else 'Выключена')+"</b>\nЛимит: 8 сообщений за 10 секунд.",parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Выключить" if enabled else "Включить",callback_data="spam:toggle")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
+        await c.message.edit_text("🛡 Защита от спама\n\nСтатус: "+('Включена' if enabled else 'Выключена')+"\nЛимит: 8 сообщений за 10 секунд.",parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Выключить" if enabled else "Включить",callback_data="spam:toggle")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
     elif action == "analytics":
         total=db.execute("SELECT COUNT(*) FROM user_profiles WHERE started=1").fetchone()[0]
         active=db.execute("SELECT COUNT(*) FROM user_profiles WHERE started=1 AND last_active_at>=?",(int(time.time())-86400,)).fetchone()[0]
         downloads=db.execute("SELECT COUNT(*) FROM download_history WHERE success=1").fetchone()[0]
         services=db.execute("SELECT service,requests,successes,failures FROM service_stats ORDER BY requests DESC LIMIT 10").fetchall()
-        lines=["📊 <b>Аналитика</b>","",f"Пользователей: <b>{total}</b>",f"Активны за 24 часа: <b>{active}</b>",f"Успешных загрузок: <b>{downloads}</b>","","<b>Популярные сервисы:</b>"]
+        lines=["📊 Аналитика","",f"Пользователей: {total}",f"Активны за 24 часа: {active}",f"Успешных загрузок: {downloads}","","Популярные сервисы:"]
         lines += [f"• {html.escape(a)} — {b} запросов, успешно {c}, ошибок {d}" for a,b,c,d in services] or ["Статистика пока пуста."]
         await c.message.edit_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🖥 Ошибки",callback_data="panel:server")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
     elif action == "server":
         count=db.execute("SELECT COUNT(*) FROM bot_errors").fetchone()[0]
         recent=db.execute("SELECT source,details,ts FROM bot_errors ORDER BY id DESC LIMIT 5").fetchall()
-        lines=["🖥 <b>Сервер и ошибки</b>","",f"Ошибок в журнале: <b>{count}</b>","Полная статистика CPU/RAM/диска: <code>/server</code>","Все ошибки: <code>/errors</code>",""]
+        lines=["🖥 Сервер и ошибки","",f"Ошибок в журнале: {count}","Полная статистика CPU/RAM/диска: <code>/server</code>","Все ошибки: <code>/errors</code>",""]
         lines += [f"• {fmt_date(ts)} [{html.escape(source or '')}] {html.escape((details or '')[:160])}" for source,details,ts in recent] or ["Ошибок пока нет."]
         await c.message.edit_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Обновить",callback_data="panel:server")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
     elif action == "audit":
         rows=db.execute("SELECT action,target_id,details,ts FROM admin_audit ORDER BY id DESC LIMIT 15").fetchall()
-        lines=["🧾 <b>Журнал действий администратора</b>",""]
+        lines=["🧾 Журнал действий администратора",""]
         lines += [f"• {fmt_date(ts)} — {html.escape(act)} {target or ''} {html.escape(details or '')}" for act,target,details,ts in rows] or ["Записей пока нет."]
         await c.message.edit_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Обновить",callback_data="panel:audit")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
     elif action == "export":
@@ -1451,7 +1451,7 @@ async def panel_blacklist_unban(c: CallbackQuery):
     audit("unban",uid,"Разблокировка из панели")
     await c.answer("Пользователь разблокирован")
     blocked=db.execute("SELECT l.user_id,COALESCE(p.first_name,''),COALESCE(p.username,'') FROM user_limits l LEFT JOIN user_profiles p ON p.user_id=l.user_id WHERE l.blocked=1 ORDER BY l.user_id LIMIT 30").fetchall()
-    lines=["🚫 <b>Чёрный список</b>",""]; buttons=[]
+    lines=["🚫 Чёрный список",""]; buttons=[]
     for bid,name,username in blocked:
         label='@'+username if username else (name or 'Без имени')
         lines.append(f"• {html.escape(label)} — <code>{bid}</code>")
@@ -1467,7 +1467,7 @@ async def panel_spam_toggle(c: CallbackQuery):
     enabled=setting("spam_protection",True)
     audit("spam_protection",None,"enabled" if enabled else "disabled")
     await c.answer("Защита включена" if enabled else "Защита выключена")
-    await c.message.edit_text("🛡 <b>Защита от спама</b>\n\nСтатус: <b>"+('Включена' if enabled else 'Выключена')+"</b>\nЛимит: 8 сообщений за 10 секунд.",parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Выключить" if enabled else "Включить",callback_data="spam:toggle")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
+    await c.message.edit_text("🛡 Защита от спама\n\nСтатус: "+('Включена' if enabled else 'Выключена')+"\nЛимит: 8 сообщений за 10 секунд.",parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Выключить" if enabled else "Включить",callback_data="spam:toggle")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
 
 @dp.callback_query(F.data.startswith("toggle:"))
 async def toggle_feature(c: CallbackQuery):
@@ -1595,16 +1595,16 @@ async def on_server(m: Message):
         uptime = format_uptime(time.monotonic() - STARTED_AT)
         error_count = db.execute("SELECT COUNT(*) FROM bot_errors").fetchone()[0]
         text = (
-            "🖥 <b>Состояние сервера</b>\n\n"
-            f"⚙️ CPU: <b>{stats['cpu']:.1f}%</b>\n"
-            f"🧠 RAM: <b>{format_bytes(stats['ram_used'])} / "
-            f"{format_bytes(stats['ram_total'])} ({stats['ram_percent']:.1f}%)</b>\n"
-            f"💾 Диск: <b>{format_bytes(stats['disk_used'])} / "
-            f"{format_bytes(stats['disk_total'])} ({stats['disk_percent']:.1f}%)</b>\n"
-            f"📦 Свободно на диске: <b>{format_bytes(stats['disk_free'])}</b>\n"
-            f"📥 Активных загрузок: <b>{ACTIVE_DOWNLOADS}</b>\n"
-            f"⚠️ Ошибок в журнале: <b>{error_count}</b>\n"
-            f"⏱ Бот работает: <b>{uptime}</b>"
+            "🖥 Состояние сервера\n\n"
+            f"⚙️ CPU: {stats['cpu']:.1f}%\n"
+            f"🧠 RAM: {format_bytes(stats['ram_used'])} / "
+            f"{format_bytes(stats['ram_total'])} ({stats['ram_percent']:.1f}%)\n"
+            f"💾 Диск: {format_bytes(stats['disk_used'])} / "
+            f"{format_bytes(stats['disk_total'])} ({stats['disk_percent']:.1f}%)\n"
+            f"📦 Свободно на диске: {format_bytes(stats['disk_free'])}\n"
+            f"📥 Активных загрузок: {ACTIVE_DOWNLOADS}\n"
+            f"⚠️ Ошибок в журнале: {error_count}\n"
+            f"⏱ Бот работает: {uptime}"
         )
         await m.answer(text, parse_mode="HTML")
     except Exception:
@@ -1643,7 +1643,7 @@ async def server_monitor():
                         try:
                             await bot.send_message(
                                 target,
-                                f"⚠️ <b>Предупреждение сервера</b>\n{alert_text}",
+                                f"⚠️ Предупреждение сервера\n{alert_text}",
                                 parse_mode="HTML",
                             )
                         except Exception:
@@ -1871,28 +1871,28 @@ async def admin_users(m: Message):
 
     if not rows:
         return await m.answer(
-            "👥 <b>Пользователи</b>\n\n"
+            "👥 Пользователи\n\n"
             "Пока никто не зарегистрировался. Пользователь появится после /start.",
             parse_mode="HTML",
         )
 
-    lines = ["👥 <b>Пользователи бота</b>", f"Всего в списке: <b>{len(rows)}</b>", ""]
+    lines = ["👥 Пользователи бота", f"Всего в списке: {len(rows)}", ""]
     for uid, name, username, plan, limit, blocked, mp3, used in rows:
         display = f"@{html.escape(username)}" if username else html.escape(name or "Без имени")
         limit_text = "∞" if limit < 0 else str(limit)
         status = "🔴 Заблокирован" if blocked else "🟢 Активен"
         lines.extend([
-            f"👤 <b>{display}</b>",
+            f"👤 {display}",
             f"   <code>ID: {uid}</code>",
-            f"   💎 Тариф: <b>{html.escape(plan)}</b>",
-            f"   📥 Скачивания: <b>{used}/{limit_text}</b> сегодня",
+            f"   💎 Тариф: {html.escape(plan)}",
+            f"   📥 Скачивания: {used}/{limit_text} сегодня",
             f"   🎵 MP3: {'Включён' if mp3 else 'Выключен'}",
             f"   Статус: {status}",
             "",
         ])
 
     lines.extend([
-        "⚙️ <b>Команды управления</b>",
+        "⚙️ Команды управления",
         "<code>/plan ID free</code> — Free (5/день)",
         "<code>/plan ID premium</code> — Premium (50/день)",
         "<code>/plan ID vip</code> — VIP (200/день)",
@@ -2062,10 +2062,10 @@ async def admin_search_user(m: Message):
             ).fetchall()
     if not rows:
         return await m.answer("Ничего не найдено. Если это username, пользователь должен хотя бы раз написать в Business-чат после обновления бота.")
-    text = ["🔎 <b>Результаты поиска</b>"]
+    text = ["🔎 Результаты поиска"]
     for uid, name, username in rows:
         label = f"@{username}" if username else (name or "Без имени")
-        text.append(f"• <b>{html.escape(label)}</b> — <code>{uid}</code>  /user {uid}")
+        text.append(f"• {html.escape(label)} — <code>{uid}</code>  /user {uid}")
     await m.answer("\n".join(text), parse_mode="HTML")
 
 @dp.message(Command("user"))
@@ -2112,14 +2112,14 @@ async def admin_user_card(m: Message):
     ).fetchall()
     label = f"@{username}" if username else name or "Без имени"
     body = (
-        f"👤 <b>Карточка пользователя</b>\n\n"
-        f"Имя: <b>{html.escape(label)}</b>\nID: <code>{uid}</code>\n"
-        f"Тариф: <b>{html.escape(plan)}</b>\n"
+        f"👤 Карточка пользователя\n\n"
+        f"Имя: {html.escape(label)}\nID: <code>{uid}</code>\n"
+        f"Тариф: {html.escape(plan)}\n"
         f"Лимит: {'∞' if limit < 0 else limit}\n"
-        f"Подписка до: <b>{fmt_date(expiry) if expiry else 'без срока'}</b>\n"
+        f"Подписка до: {fmt_date(expiry) if expiry else 'без срока'}\n"
         f"Статус: {'🔴 Заблокирован' if blocked else '🟢 Активен'}\n"
-        f"Всего скачиваний: <b>{downloads}</b>\n"
-        f"Сообщений в Business-истории: <b>{messages}</b>\n"
+        f"Всего скачиваний: {downloads}\n"
+        f"Сообщений в Business-истории: {messages}\n"
         f"Первое обращение: {fmt_date(joined)}\nПоследняя активность: {fmt_date(active)}\n\n"
         f"/userhistory {uid} — история"
     )
@@ -2139,7 +2139,7 @@ async def admin_user_history(m: Message):
     ).fetchall()
     if not rows:
         return await m.answer("Сохранённой истории этого пользователя пока нет.")
-    lines = [f"🗂 <b>Последние сообщения пользователя {uid}</b>"]
+    lines = [f"🗂 Последние сообщения пользователя {uid}"]
     for sender, text, mtype, ts in reversed(rows):
         lines.append(f"• {html.escape(sender or '')}: {html.escape((text or '['+(mtype or 'медиа')+']')[:350])}")
     await m.answer("\n".join(lines), parse_mode="HTML")
@@ -2151,7 +2151,7 @@ async def admin_popular(m: Message):
     rows = db.execute("SELECT service,requests,successes,failures FROM service_stats ORDER BY requests DESC").fetchall()
     if not rows:
         return await m.answer("Статистика сервисов пока пуста.")
-    lines = ["📊 <b>Популярные сервисы</b>"]
+    lines = ["📊 Популярные сервисы"]
     for service, requests, successes, failures in rows:
         lines.append(f"• {html.escape(service)}: {requests} запросов, ✅ {successes}, ❌ {failures}")
     await m.answer("\n".join(lines), parse_mode="HTML")
@@ -2163,7 +2163,7 @@ async def admin_errors(m: Message):
     rows = db.execute("SELECT source,details,ts FROM bot_errors ORDER BY id DESC LIMIT 15").fetchall()
     if not rows:
         return await m.answer("Ошибок пока нет.")
-    lines = ["⚠️ <b>Последние ошибки</b>"]
+    lines = ["⚠️ Последние ошибки"]
     for source, details, ts in rows:
         lines.append(f"• {fmt_date(ts)} [{html.escape(source or '')}] {html.escape((details or '')[:250])}")
     await m.answer("\n".join(lines), parse_mode="HTML")
@@ -2175,7 +2175,7 @@ async def admin_audit_log(m: Message):
     rows = db.execute("SELECT action,target_id,details,ts FROM admin_audit ORDER BY id DESC LIMIT 20").fetchall()
     if not rows:
         return await m.answer("Журнал действий пока пуст.")
-    lines = ["🧾 <b>Журнал администратора</b>"]
+    lines = ["🧾 Журнал администратора"]
     for action, target, details, ts in rows:
         lines.append(f"• {fmt_date(ts)} — {html.escape(action)} {target or ''} {html.escape(details or '')}")
     await m.answer("\n".join(lines), parse_mode="HTML")
@@ -2560,7 +2560,7 @@ def music_results_keyboard(chat_id: int, page: int, count: int):
 
 
 def music_results_text(query: str, items: list[dict], page: int):
-    lines = [f"🔎 <b>{html.escape(query)}</b>\n"]
+    lines = [f"🔎 {html.escape(query)}\n"]
     for i, item in enumerate(items, 1):
         title = html.escape(item.get("title") or query)
         author = html.escape(item.get("author") or item.get("source") or "")
