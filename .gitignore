@@ -3,3 +3,5 @@ cookies.txt
 __pycache__/
 *.py[cod]
 .env
+
+*_cookies.txt
