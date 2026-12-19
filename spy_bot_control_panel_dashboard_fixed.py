@@ -44,6 +44,7 @@ import sqlite3
 import tempfile
 import io
 import time
+from zoneinfo import ZoneInfo
 import secrets
 
 import aiohttp
@@ -442,7 +443,7 @@ def record_error(source: str, error: Exception | str):
     db.commit()
 
 def fmt_date(ts):
-    return time.strftime("%d.%m.%Y %H:%M", time.localtime(ts)) if ts else "нет данных"
+    return time.strftime("%d.%m.%Y %H:%M", time.gmtime(ts + 3 * 3600)) if ts else "нет данных"
 
 def find_profile_id(query: str):
     """Ищет пользователя как в CRM, так и в сохранённых Telegram Business чатах."""
