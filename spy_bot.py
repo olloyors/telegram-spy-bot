@@ -1495,7 +1495,8 @@ async def storage_cleanup(c: CallbackQuery):
 @dp.message(Command("help"))
 async def on_help(m: Message):
     lang = get_lang(m.chat.id)
-    await m.answer(t("help_text", lang))
+    me = await bot.get_me()
+    await m.answer(t("help_text", lang).format(username=me.username))
 
 
 @dp.callback_query(F.data.startswith("lang:"))
