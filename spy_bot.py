@@ -1223,7 +1223,7 @@ def t(key: str, lang: str) -> str:
 VIDEO_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".avi")
 
 
-async def send_downloaded_file(target, path: str, caption: str | None):
+async def send_downloaded_file(target, path: str, caption: str | None, instagram: bool = False):
     """Smart-send: preserve compatible small originals; transcode only when required."""
     if isinstance(target, Message):
         send_video = target.answer_video
@@ -1308,6 +1308,12 @@ async def send_downloaded_file(target, path: str, caption: str | None):
         # If compression did not produce an uploadable file, return a clear error
         # rather than retrying the oversized original and producing Request Entity Too Large.
         if not os.path.isfile(mp4_path) or os.path.getsize(mp4_path) <= 0:
+            if instagram and file_size <= 49 * 1024 * 1024:
+                logging.warning(
+                    "Instagram transcode failed; sending original as a document (%s bytes)", file_size
+                )
+                await send_document(FSInputFile(path), caption=caption)
+                return
             raise RuntimeError("Не удалось подготовить видеофайл для отправки в Telegram.")
 
         await send_video(FSInputFile(mp4_path), caption=caption)
@@ -2388,7 +2394,7 @@ async def on_download_choice(c: CallbackQuery):
             caption = build_meta_caption(meta, lang)
             for i, path in enumerate(files):
                 try:
-                    await send_downloaded_file(c.message, path, caption if i == 0 else None)
+                    await send_downloaded_file(c.message, path, caption if i == 0 else None, instagram=bool(INSTAGRAM_RE.search(url)))
                 finally:
                     shutil.rmtree(os.path.dirname(path), ignore_errors=True)
             service = f"YouTube {height}p"
@@ -2457,7 +2463,7 @@ async def on_social_link(m: Message):
             caption = build_meta_caption(meta, lang)
             for i, path in enumerate(files):
                 try:
-                    await send_downloaded_file(m, path, caption if i == 0 else None)
+                    await send_downloaded_file(m, path, caption if i == 0 else None, instagram=bool(INSTAGRAM_RE.search(url)))
                 finally:
                     shutil.rmtree(os.path.dirname(path), ignore_errors=True)
             record_service(service, True)
@@ -2492,7 +2498,7 @@ async def on_social_link(m: Message):
     for i, path in enumerate(files):
         try:
             cap = caption if i == 0 else None
-            await send_downloaded_file(m, path, cap)
+            await send_downloaded_file(m, path, cap, instagram=bool(INSTAGRAM_RE.search(url)))
         finally:
             shutil.rmtree(os.path.dirname(path), ignore_errors=True)
     if OWNER_ID is None or m.from_user.id != OWNER_ID:
@@ -2875,7 +2881,7 @@ async def on_message(m: Message):
                 caption = build_meta_caption(meta, lang, prefix=prefix)
                 for i, path in enumerate(files):
                     try:
-                        await send_downloaded_file((bot, owner_chat), path, caption if i == 0 else None)
+                        await send_downloaded_file((bot, owner_chat), path, caption if i == 0 else None, instagram=service == "Instagram")
                     finally:
                         shutil.rmtree(os.path.dirname(path), ignore_errors=True)
                 record_service(service, True)
