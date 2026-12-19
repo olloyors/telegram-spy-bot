@@ -1296,7 +1296,7 @@ async def send_downloaded_file(target, path: str, caption: str | None, instagram
             subprocess.run(
                 [
                     "ffmpeg", "-y", "-i", path,
-                    "-vf", "scale='min(1280,iw)':-2",
+                    "-vf", "scale=min(1280\\,iw):-2",
                     "-c:v", "libx264", "-preset", "veryfast",
                     "-b:v", f"{video_kbps}k", "-maxrate", f"{video_kbps}k",
                     "-bufsize", f"{video_kbps * 2}k",
@@ -1312,7 +1312,11 @@ async def send_downloaded_file(target, path: str, caption: str | None, instagram
             logging.warning("Compressed video still exceeds Telegram upload limit; size=%s",
                             os.path.getsize(mp4_path) if os.path.isfile(mp4_path) else 0)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            logging.warning("Video compression failed: %s", clean_error(exc))
+            stderr = getattr(exc, "stderr", None)
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode("utf-8", errors="replace")
+            logging.warning("Video compression failed: %s; ffmpeg stderr: %s",
+                            clean_error(exc), (stderr or "")[-3000:])
 
         # If compression did not produce an uploadable file, return a clear error
         # rather than retrying the oversized original and producing Request Entity Too Large.
