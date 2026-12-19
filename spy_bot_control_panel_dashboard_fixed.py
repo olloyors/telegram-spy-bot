@@ -1138,8 +1138,8 @@ async def panel_action(c: CallbackQuery):
     elif action == "features":
         await c.message.edit_text("🧩 Управление функциями (нажми для переключения):", reply_markup=features_keyboard())
     elif action == "storage":
-        import os
-        size = os.path.getsize("messages.db") if os.path.exists("messages.db") else 0
+        # Use the same absolute path as SQLite; include uncheckpointed WAL data.
+        size = sum(os.path.getsize(path) for path in (DB_PATH, DB_PATH + "-wal") if os.path.isfile(path))
         count = db.execute("SELECT COUNT(*) FROM msgs").fetchone()[0]
         events = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
         await c.message.edit_text(f"💾 Хранилище\nБаза данных: {size/1024/1024:.2f} МБ\nСообщений: {count}\nСобытий: {events}", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🧹 Очистить историю старше 180 дней", callback_data="storage:cleanup")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
