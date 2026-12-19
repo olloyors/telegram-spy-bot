@@ -763,9 +763,56 @@ def data_owner_id(user_id: int) -> int:
 
 def admin_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="➕ Добавить администратора",callback_data="admins:add_help")],
-        [InlineKeyboardButton(text="📋 Список администраторов",callback_data="admins:list")],
+        [InlineKeyboardButton(text="➕ Назначить администратора",callback_data="admins:add_help")],
+        [InlineKeyboardButton(text="📋 Список и права администраторов",callback_data="admins:list")],
         [InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]])
+
+def admin_user_picker_keyboard():
+    rows = db.execute(
+        """SELECT user_id, first_name, username FROM user_profiles
+           WHERE started=1 ORDER BY last_active_at DESC LIMIT 50"""
+    ).fetchall()
+    buttons = []
+    for uid, first_name, username in rows:
+        uid = int(uid)
+        if is_owner(uid) or db.execute("SELECT 1 FROM bot_admins WHERE user_id=?", (uid,)).fetchone():
+            continue
+        label = (first_name or ("@" + username if username else str(uid))).strip()[:28]
+        buttons.append(InlineKeyboardButton(text="➕ " + label, callback_data=f"admins:grant:{uid}"))
+    keyboard = [buttons[i:i+2] for i in range(0, len(buttons), 2)]
+    keyboard.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:admins")])
+    return InlineKeyboardMarkup(inline_keyboard=keyboard)
+
+def admin_rights_keyboard(user_id: int):
+    import json
+    row = db.execute("SELECT permissions FROM bot_admins WHERE user_id=?", (user_id,)).fetchone()
+    if not row:
+        return admin_keyboard()
+    try:
+        active = set(json.loads(row[0] or "[]")) & ADMIN_PERMISSIONS
+    except Exception:
+        active = set()
+    labels = {
+        "panel":"🛠 Панель", "users":"👥 Пользователи", "broadcast":"📣 Рассылка",
+        "subscriptions":"💎 Подписки", "blacklist":"🚫 Чёрный список", "spam":"🛡 Антиспам",
+        "analytics":"📊 Аналитика", "server":"🖥 Сервер", "audit":"🧾 Журнал",
+        "features":"🧩 Функции", "storage":"💾 Хранилище", "settings":"⚙️ Настройки",
+        "history":"🗂 История", "search":"🔎 Поиск", "export":"📤 Экспорт",
+        "limits":"🎚 Лимиты",
+    }
+    buttons = [
+        InlineKeyboardButton(
+            text=("🟢 " if permission in active else "⚪ ") + labels.get(permission, permission),
+            callback_data=f"admins:toggle:{user_id}:{permission}"
+        )
+        for permission in sorted(ADMIN_PERMISSIONS)
+    ]
+    keyboard = [buttons[i:i+2] for i in range(0, len(buttons), 2)]
+    keyboard.extend([
+        [InlineKeyboardButton(text="🗑 Отозвать доступ", callback_data=f"admins:remove_confirm:{user_id}")],
+        [InlineKeyboardButton(text="⬅️ К списку", callback_data="admins:list")],
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=keyboard)
 
 @dp.message(Command("admins"))
 async def manage_admins_command(m: Message):
@@ -814,19 +861,108 @@ async def admin_rights_command(m: Message):
 
 @dp.callback_query(F.data.startswith("admins:"))
 async def admins_callback(c: CallbackQuery):
-    if not is_owner(c.from_user.id): return await c.answer("Только владелец.",show_alert=True)
-    action=c.data.split(":",1)[1]
-    if action=="add_help":
-        await c.message.edit_text("Добавить: /admin_add @username или /admin_add ID\nПрава: /admin_rights ID users,broadcast,history\nУдалить: /admin_remove ID",reply_markup=admin_keyboard())
-    elif action=="list":
-        rows=db.execute("SELECT user_id,username,permissions FROM bot_admins ORDER BY added_at DESC").fetchall()
+    if not is_owner(c.from_user.id):
+        return await c.answer("Только владелец.", show_alert=True)
+    parts = c.data.split(":")
+    action = parts[1]
+    if action == "add_help":
+        await c.message.edit_text(
+            "➕ Выберите пользователя, которому хотите выдать права администратора. "
+            "Показаны пользователи, которые уже запускали бота.",
+            reply_markup=admin_user_picker_keyboard()
+        )
+    elif action == "grant" and len(parts) == 3 and parts[2].isdigit():
+        uid = int(parts[2])
+        if is_owner(uid):
+            await c.answer("Владелец не может быть назначен администратором.", show_alert=True)
+            return
+        profile = db.execute("SELECT username FROM user_profiles WHERE user_id=? AND started=1", (uid,)).fetchone()
+        if not profile:
+            await c.answer("Пользователь не найден. Он должен сначала запустить бота.", show_alert=True)
+            return
+        db.execute(
+            "INSERT INTO bot_admins(user_id,username,permissions,added_by,added_at) VALUES(?,?,'[]',?,?) "
+            "ON CONFLICT(user_id) DO NOTHING",
+            (uid, profile[0] or "", c.from_user.id, int(time.time()))
+        )
+        db.commit()
+        audit("admin_add", uid, "Добавлен через панель")
+        await c.message.edit_text(
+            f"✅ Пользователь <code>{uid}</code> назначен администратором.\n"
+            "Теперь включи нужные права кнопками ниже.",
+            parse_mode="HTML",
+            reply_markup=admin_rights_keyboard(uid)
+        )
+    elif action == "list":
+        rows = db.execute("SELECT user_id,username,permissions FROM bot_admins ORDER BY added_at DESC").fetchall()
+        buttons = []
         import json
-        lines=[]
-        for uid,username,raw in rows:
-            try: rights=", ".join(json.loads(raw or "[]")) or "нет прав"
-            except Exception: rights="ошибка данных"
-            lines.append(f"• <code>{uid}</code> @{html.escape(username or 'без username')}\n  Права: {html.escape(rights)}")
-        await c.message.edit_text("👮 Администраторы\n\n"+("\n".join(lines) if lines else "Список пуст."),parse_mode="HTML",reply_markup=admin_keyboard())
+        for uid, username, raw in rows:
+            try:
+                rights = json.loads(raw or "[]")
+            except Exception:
+                rights = []
+            label = (("@" + username) if username else str(uid))[:30]
+            buttons.append([InlineKeyboardButton(
+                text=f"👤 {label} · {len(rights)} прав",
+                callback_data=f"admins:edit:{int(uid)}"
+            )])
+        buttons.append([InlineKeyboardButton(text="➕ Назначить администратора", callback_data="admins:add_help")])
+        buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:admins")])
+        await c.message.edit_text(
+            "📋 Выберите администратора для настройки прав или отзыва доступа:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+        )
+    elif action == "edit" and len(parts) == 3 and parts[2].isdigit():
+        uid = int(parts[2])
+        row = db.execute("SELECT username FROM bot_admins WHERE user_id=?", (uid,)).fetchone()
+        if not row:
+            await c.answer("Администратор не найден.", show_alert=True)
+            return
+        await c.message.edit_text(
+            f"👮 Настройка администратора <code>{uid}</code> "
+            f"@{html.escape(row[0] or 'без username')}\nНажимай на права, чтобы включать или отключать их.",
+            parse_mode="HTML",
+            reply_markup=admin_rights_keyboard(uid)
+        )
+    elif action == "toggle" and len(parts) == 4 and parts[2].isdigit():
+        uid, permission = int(parts[2]), parts[3]
+        if permission not in ADMIN_PERMISSIONS:
+            await c.answer("Неизвестное право.", show_alert=True)
+            return
+        row = db.execute("SELECT permissions FROM bot_admins WHERE user_id=?", (uid,)).fetchone()
+        if not row:
+            await c.answer("Администратор не найден.", show_alert=True)
+            return
+        import json
+        try:
+            rights = set(json.loads(row[0] or "[]"))
+        except Exception:
+            rights = set()
+        if permission in rights:
+            rights.remove(permission)
+        else:
+            rights.add(permission)
+        db.execute("UPDATE bot_admins SET permissions=? WHERE user_id=?", (json.dumps(sorted(rights)), uid))
+        db.commit()
+        audit("admin_rights", uid, ",".join(sorted(rights)) or "none")
+        await c.message.edit_reply_markup(reply_markup=admin_rights_keyboard(uid))
+    elif action == "remove_confirm" and len(parts) == 3 and parts[2].isdigit():
+        uid = int(parts[2])
+        await c.message.edit_text(
+            f"⚠️ Отозвать права администратора у <code>{uid}</code>?",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="Да, отозвать", callback_data=f"admins:remove:{uid}")],
+                [InlineKeyboardButton(text="Отмена", callback_data=f"admins:edit:{uid}")]
+            ])
+        )
+    elif action == "remove" and len(parts) == 3 and parts[2].isdigit():
+        uid = int(parts[2])
+        db.execute("DELETE FROM bot_admins WHERE user_id=?", (uid,))
+        db.commit()
+        audit("admin_remove", uid, "Доступ отозван через панель")
+        await c.message.edit_text("✅ Доступ администратора отозван.", reply_markup=admin_keyboard())
     await c.answer()
 
 def merge_imported_database(source_path: str) -> tuple[str, dict]:
