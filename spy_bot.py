@@ -161,7 +161,7 @@ DIRECT_AUDIO_RE = re.compile(
 )
 
 # Собственный лимит размера скачивания отключён.
-YOUTUBE_FORMAT = "best[height<=720]/best"
+YOUTUBE_FORMAT = "bv*[height<=720]+ba/b[height<=720]/b"
 PENDING_DOWNLOADS = {}  # временные запросы выбора качества в личном чате
 PENDING_DB_IMPORTS = set()  # владельцы, ожидающие загрузку резервной SQLite-базы
 
@@ -198,7 +198,7 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
     if YOUTUBE_RE.search(url):
         if quality_height:
             # Выбираем видео не выше выбранного разрешения и объединяем с аудио.
-            opts["format"] = f"bestvideo[height<={quality_height}]+bestaudio/best[height<={quality_height}]/best"
+            opts["format"] = f"bv*[height<={quality_height}]+ba/b[height<={quality_height}]/b"
         else:
             opts["format"] = YOUTUBE_FORMAT
         opts["noplaylist"] = True
@@ -215,14 +215,16 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
         if YOUTUBE_RE.search(url):
             if quality_height:
                 format_candidates = [
-                    f"bestvideo[height<={quality_height}]+bestaudio/best[height<={quality_height}]/best",
-                    f"best[height<={quality_height}]/best",
-                    "best",
+                    f"bv*[height<={quality_height}]+ba/b[height<={quality_height}]/b",
+                    "bv*+ba/b",
+                    "bv*+ba/b",
+                    "b",
                 ]
             else:
                 format_candidates = [
-                    "best[height<=720]/best",
-                    "best",
+                    "bv*[height<=720]+ba/b[height<=720]/b",
+                    "bv*+ba/b",
+                    "b",
                 ]
         for attempt, fmt in enumerate(format_candidates, start=1):
             attempt_opts = dict(opts)
@@ -252,8 +254,8 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
             except Exception as exc:
                 last_error = exc
                 if attempt < len(format_candidates):
-                    logging.warning("Download attempt %s/%s failed: %s",
-                                    attempt, len(format_candidates), clean_error(exc))
+                    logging.warning("YouTube format attempt %s/%s (%s) failed: %s",
+                                    attempt, len(format_candidates), fmt or "default", clean_error(exc))
         raise last_error
 
     global ACTIVE_DOWNLOADS
