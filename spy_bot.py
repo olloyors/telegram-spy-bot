@@ -37,6 +37,7 @@ import asyncio
 import html
 import logging
 import csv
+import difflib
 import os
 import re
 import shutil
@@ -2514,6 +2515,48 @@ async def search_music_candidates(query: str, page: int = 0) -> list[dict]:
     return await loop.run_in_executor(None, _search)
 
 
+
+def music_query_matches_results(query: str, items: list[dict]) -> bool:
+    """Отсекает случайный текст, если найденные композиции не связаны с запросом."""
+    query_tokens = re.findall(r"[^\\W_]{2,}", query.casefold(), flags=re.UNICODE)
+    if not query_tokens:
+        return False
+
+    candidates = []
+    for item in items:
+        candidates.append(
+            f"{item.get('title') or ''} {item.get('author') or ''}".casefold()
+        )
+
+    if len(query_tokens) > 1:
+        matched = sum(
+            1 for token in query_tokens
+            if any(token in candidate for candidate in candidates)
+        )
+        return matched >= max(1, (len(query_tokens) + 1) // 2)
+
+    token = query_tokens[0]
+    if len(token) < 8:
+        return True
+
+    normalized_query = re.sub(r"[^\\w]", "", token, flags=re.UNICODE)
+    best_score = 0.0
+    for candidate in candidates:
+        normalized_candidate = re.sub(r"[^\\w]", "", candidate, flags=re.UNICODE)
+        if normalized_query and normalized_query in normalized_candidate:
+            return True
+        best_score = max(
+            best_score,
+            difflib.SequenceMatcher(None, normalized_query, normalized_candidate).ratio(),
+        )
+        for word in re.findall(r"[^\\W_]{3,}", candidate, flags=re.UNICODE):
+            best_score = max(
+                best_score,
+                difflib.SequenceMatcher(None, normalized_query, word).ratio(),
+            )
+    return best_score >= 0.72
+
+
 def music_search_links(query: str) -> str:
     """Возвращает прямые страницы поиска в популярных музыкальных каталогах."""
     from urllib.parse import quote_plus
@@ -2585,8 +2628,11 @@ async def on_music_search_text(m: Message):
     status = await m.answer("🔎 Ищу композиции…")
     try:
         items = await search_music_candidates(query, 0)
-        if not items:
-            await status.edit_text(music_search_links(query), disable_web_page_preview=True)
+        if not items or not music_query_matches_results(query, items):
+            await status.edit_text(
+                "Не удалось распознать название песни или исполнителя. "
+                "Проверьте текст и попробуйте ещё раз."
+            )
             return
         PENDING_MUSIC_SEARCHES[m.chat.id] = {
             "user_id": m.from_user.id, "query": query, "page": 0, "items": items,
@@ -2599,7 +2645,9 @@ async def on_music_search_text(m: Message):
         )
     except Exception as exc:
         record_error("music_search", exc)
-        await status.edit_text(music_search_links(query), disable_web_page_preview=True)
+        await status.edit_text(
+            "Поиск музыки сейчас недоступен. Попробуйте отправить название позже."
+        )
 
 
 @dp.callback_query(F.data.startswith("music:"))
