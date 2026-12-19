@@ -92,6 +92,19 @@ def check_local_cookie_file(path: str = COOKIE_TEST_FILE) -> tuple[bool, int]:
     return True, valid_rows
 
 
+# Покупатель кладёт собственный Netscape cookies-файл рядом со скриптом.
+# Сам файл cookies.txt исключён из Git и не должен публиковаться.
+COOKIE_FILE = os.getenv("YTDLP_COOKIE_FILE", "cookies.txt")
+
+
+def _with_local_cookies(options: dict) -> dict:
+    """Подключает локальный файл cookies, если покупатель его добавил."""
+    configured = dict(options)
+    if os.path.isfile(COOKIE_FILE) and os.path.getsize(COOKIE_FILE) > 0:
+        configured["cookiefile"] = COOKIE_FILE
+    return configured
+
+
 def clean_error(e: Exception) -> str:
     """Убирает ANSI-коды цвета и обрезает длинный текст ошибки yt-dlp."""
     text = ANSI_RE.sub("", str(e)).strip()
