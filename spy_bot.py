@@ -198,7 +198,8 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
     }
     if YOUTUBE_RE.search(url):
         if quality_height:
-            # Выбираем видео не выше выбранного разрешения и объединяем с аудио.
+            quality_height = min(int(quality_height), 720)
+            # Никогда не загружаем YouTube выше 720p.
             opts["format"] = f"bv*[height<={quality_height}]+ba/b[height<={quality_height}]/b"
         else:
             opts["format"] = YOUTUBE_FORMAT
@@ -217,14 +218,12 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
             if quality_height:
                 format_candidates = [
                     f"bv*[height<={quality_height}]+ba/b[height<={quality_height}]/b",
-                    "bv*+ba/b",
-                    "b",
+                    f"b[height<={quality_height}]",
                 ]
             else:
                 format_candidates = [
                     "bv*[height<=720]+ba/b[height<=720]/b",
-                    "bv*+ba/b",
-                    "b",
+                    "b[height<=720]",
                 ]
         for attempt, fmt in enumerate(format_candidates, start=1):
             attempt_opts = dict(opts)
@@ -279,7 +278,7 @@ async def available_youtube_qualities(url: str) -> list[int]:
             info = ydl.extract_info(url, download=False)
         heights = {int(f["height"]) for f in info.get("formats", [])
                    if f.get("height") and f.get("vcodec") != "none"}
-        return sorted((h for h in heights if h <= 2160), reverse=True)
+        return sorted((h for h in heights if h <= 720), reverse=True)
     return await loop.run_in_executor(None, _probe)
 
 
@@ -2316,7 +2315,7 @@ async def on_social_link(m: Message):
                     PENDING_DOWNLOADS.pop(next(iter(PENDING_DOWNLOADS)))
                 return await m.answer(
                     "Выберите качество видео или скачайте только аудио:",
-                    reply_markup=quality_keyboard(key, heights[:8]),
+                    reply_markup=quality_keyboard(key, [h for h in heights if h <= 720][:8]),
                 )
         except Exception as e:
             record_error("youtube_probe", e)
