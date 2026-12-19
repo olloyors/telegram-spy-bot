@@ -2028,6 +2028,18 @@ async def on_mp3(m: Message):
     await status.delete()
 
 
+@dp.callback_query(F.data.startswith("dlskip:"))
+async def on_download_skip(c: CallbackQuery):
+    key = c.data.split(":", 1)[1]
+    item = PENDING_DOWNLOADS.get(key)
+    allowed_user_id = item.get("allowed_user_id", item.get("user_id")) if item else None
+    if not item or allowed_user_id != c.from_user.id:
+        return await c.answer("Запрос устарел.", show_alert=True)
+    PENDING_DOWNLOADS.pop(key, None)
+    await c.answer("Хорошо")
+    await c.message.edit_text("Загрузка завершена. Аудио не запрашивали.")
+
+
 @dp.callback_query(F.data.startswith("dlq:"))
 async def on_download_choice(c: CallbackQuery):
     parts = c.data.split(":")
@@ -2035,13 +2047,14 @@ async def on_download_choice(c: CallbackQuery):
         return await c.answer("Запрос устарел", show_alert=True)
     _, key, mode, value = parts
     item = PENDING_DOWNLOADS.get(key)
-    if not item or item["user_id"] != c.from_user.id:
+    allowed_user_id = item.get("allowed_user_id", item.get("user_id")) if item else None
+    if not item or allowed_user_id != c.from_user.id:
         return await c.answer("Запрос устарел. Отправьте ссылку ещё раз.", show_alert=True)
     PENDING_DOWNLOADS.pop(key, None)
     url = item["url"]
     lang = get_lang(c.message.chat.id)
     await c.answer("Начинаю загрузку")
-    await c.message.edit_text("⏳ Загружаю выбранный вариант...")
+    await c.message.edit_text("⏳ Загружаю аудио..." if mode == "a" else "⏳ Загружаю выбранный вариант...")
     try:
         if mode == "a":
             path = None
@@ -2049,11 +2062,12 @@ async def on_download_choice(c: CallbackQuery):
                 path, meta = await download_audio(url)
                 await bot.send_audio(c.message.chat.id, FSInputFile(path),
                                      title=meta.get("title") or None,
-                                     performer=meta.get("author") or None)
+                                     performer=meta.get("author") or None,
+                                     caption=f"🎵 MP3 • {item.get('service', 'YouTube')}")
             finally:
                 if path:
                     shutil.rmtree(os.path.dirname(path), ignore_errors=True)
-            service = "YouTube MP3"
+            service = item.get("service", "YouTube") + " MP3"
         else:
             height = int(value)
             files, meta = await download_media(url, quality_height=height)
@@ -2065,11 +2079,12 @@ async def on_download_choice(c: CallbackQuery):
                     shutil.rmtree(os.path.dirname(path), ignore_errors=True)
             service = f"YouTube {height}p"
         record_service(service, True)
-        if OWNER_ID is None or c.from_user.id != OWNER_ID:
-            record_user_download(c.from_user.id, service=service)
+        stats_user_id = item.get("stats_user_id", c.from_user.id)
+        if OWNER_ID is None or stats_user_id != OWNER_ID:
+            record_user_download(stats_user_id, service=service)
         await c.message.delete()
     except Exception as e:
-        record_service("YouTube choice", False)
+        record_service(item.get("service", "YouTube") + (" MP3" if mode == "a" else " choice"), False)
         record_error("download_choice", e)
         await c.message.edit_text("Не удалось скачать выбранный вариант. Возможно, он недоступен или файл превышает лимит отправки.")
 
@@ -2122,26 +2137,31 @@ async def on_social_link(m: Message):
             record_error("youtube_probe", e)
     status = await m.answer(t("insta_downloading", lang))
     if service != "YouTube":
-        path = None
+        files = []
         try:
-            path, meta = await download_audio(url)
-            await m.answer_audio(
-                FSInputFile(path),
-                title=meta.get("title") or None,
-                performer=meta.get("author") or None,
-                caption=f"🎵 MP3 • {service}",
-            )
-            record_service(service + " MP3", True)
+            files, meta = await download_media(url)
+            caption = build_meta_caption(meta, lang)
+            for i, path in enumerate(files):
+                try:
+                    await send_downloaded_file(m, path, caption if i == 0 else None)
+                finally:
+                    shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+            record_service(service, True)
             if OWNER_ID is None or m.from_user.id != OWNER_ID:
-                record_user_download(m.from_user.id, service=service + " MP3")
+                record_user_download(m.from_user.id, service=service)
+            key = secrets.token_urlsafe(5).replace("-", "").replace("_", "")[:8]
+            PENDING_DOWNLOADS[key] = {"url": url, "user_id": m.from_user.id,
+                                      "allowed_user_id": m.from_user.id,
+                                      "service": service, "stats_user_id": m.from_user.id}
+            await m.answer("Нужно ещё аудио в MP3?", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🎵 Да, отправить аудио", callback_data=f"dlq:{key}:a:0"),
+                 InlineKeyboardButton(text="Нет, спасибо", callback_data=f"dlskip:{key}")]
+            ]))
         except Exception as e:
-            record_service(service + " MP3", False)
-            record_error("download_mp3:" + service, e)
+            record_service(service, False)
+            record_error("download:" + service, e)
             await status.edit_text(t("insta_failed", lang).format(error=clean_error(e)))
             return
-        finally:
-            if path:
-                shutil.rmtree(os.path.dirname(path), ignore_errors=True)
         await status.delete()
         return
 
@@ -2234,26 +2254,32 @@ async def on_message(m: Message):
         if platform_setting and not setting(platform_setting):
             return
         if service != "YouTube":
-            path = None
+            files = []
             try:
-                path, meta = await download_audio(match.group(0))
-                await bot.send_audio(
-                    owner_chat, FSInputFile(path),
-                    title=meta.get("title") or None,
-                    performer=meta.get("author") or None,
-                    caption=f"🎵 MP3 • {service} • {m.from_user.full_name}",
-                )
-                record_service(service + " MP3", True)
+                files, meta = await download_media(match.group(0))
+                prefix = t("media_from_contact", lang).format(name=m.from_user.full_name)
+                caption = build_meta_caption(meta, lang, prefix=prefix)
+                for i, path in enumerate(files):
+                    try:
+                        await send_downloaded_file((bot, owner_chat), path, caption if i == 0 else None)
+                    finally:
+                        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+                record_service(service, True)
+                if OWNER_ID is None or m.from_user.id != OWNER_ID:
+                    record_user_download(m.from_user.id, service=service)
+                key = secrets.token_urlsafe(5).replace("-", "").replace("_", "")[:8]
+                PENDING_DOWNLOADS[key] = {"url": match.group(0), "user_id": m.from_user.id,
+                                          "allowed_user_id": owner_id, "service": service,
+                                          "stats_user_id": m.from_user.id}
+                await bot.send_message(owner_chat, "Нужно ещё аудио в MP3?", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="🎵 Да, отправить аудио", callback_data=f"dlq:{key}:a:0"),
+                     InlineKeyboardButton(text="Нет, спасибо", callback_data=f"dlskip:{key}")]
+                ]))
             except Exception as e:
-                record_service(service + " MP3", False)
-                record_error("business_download_mp3:" + service, e)
+                record_service(service, False)
+                record_error("business_download:" + service, e)
                 await bot.send_message(owner_chat, t("insta_failed", lang).format(error=clean_error(e)))
                 return
-            finally:
-                if path:
-                    shutil.rmtree(os.path.dirname(path), ignore_errors=True)
-            if OWNER_ID is None or m.from_user.id != OWNER_ID:
-                record_user_download(m.from_user.id, service=service + " MP3")
             return
 
         try:
