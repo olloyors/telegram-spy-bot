@@ -275,8 +275,7 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
             if is_instagram:
                 public_opts = dict(attempt_opts)
                 public_opts.pop("cookiefile", None)
-                cookie_attempts = [("without cookies", public_opts),
-                                   ("with Instagram cookies", _with_platform_cookies(attempt_opts, url))]
+                cookie_attempts = [("Instagram without cookies", public_opts)]
             else:
                 cookie_attempts = [("existing cookie handling", _with_platform_cookies(attempt_opts, url))]
 
