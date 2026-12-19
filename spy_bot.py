@@ -64,7 +64,7 @@ from aiogram.types import (
 )
 from yt_dlp import YoutubeDL
 
-ANSI_RE = re.compile(r"\\x1b\\[[0-9;]*m")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
 # Локальная проверка тестового файла cookies.
@@ -85,7 +85,7 @@ def check_local_cookie_file(path: str = COOKIE_TEST_FILE) -> tuple[bool, int]:
                 if not line or line.startswith("#"):
                     continue
                 # В Netscape cookie file запись содержит семь полей.
-                if len(line.split("\\t")) == 7:
+                if len(line.split("\t")) == 7:
                     valid_rows += 1
     except OSError:
         return False, 0
