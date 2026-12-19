@@ -51,6 +51,8 @@ import secrets
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import TelegramAPIServer
 from aiogram.dispatcher.middlewares.base import BaseMiddleware
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
@@ -453,7 +455,12 @@ TOKEN = os.environ["BOT_TOKEN"]
 # Telegram ID, даже если бота подключат с другого аккаунта. Если не задан —
 # работает прежняя проверка (любой, кто подключил бота через business-режим).
 OWNER_ID = int(os.environ["OWNER_ID"]) if os.environ.get("OWNER_ID") else None
-bot = Bot(TOKEN)
+LOCAL_API_URL = os.getenv("TELEGRAM_LOCAL_API_URL")
+if LOCAL_API_URL:
+    local_api = TelegramAPIServer.from_base(LOCAL_API_URL, is_local=True)
+    bot = Bot(TOKEN, session=AiohttpSession(api=local_api))
+else:
+    bot = Bot(TOKEN)
 dp = Dispatcher()
 
 # Railway Volume: use persistent /data when mounted; local fallback otherwise.
@@ -1771,7 +1778,14 @@ async def receive_database_import(m: Message):
     try:
         fd, temp_path = tempfile.mkstemp(prefix="db_import_", suffix=".db")
         os.close(fd)
-        await bot.download(doc, destination=temp_path)
+        # The local Bot API stores downloaded files inside its own container.
+        # Keep this small SQLite import on the public Bot API so it remains
+        # downloadable even when the bot and Local Bot API use separate volumes.
+        download_bot = Bot(TOKEN)
+        try:
+            await download_bot.download(doc, destination=temp_path)
+        finally:
+            await download_bot.session.close()
         backup_path, imported = merge_imported_database(temp_path)
         summary = "\n".join(f"{name}: +{count}" for name, count in imported.items())
         await status.edit_text(
