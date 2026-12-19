@@ -1997,7 +1997,8 @@ async def on_social_link(m: Message):
     caption = build_meta_caption(meta, lang)
     for i, path in enumerate(files):
         try:
-            cap = caption if i == 0 else None            await send_downloaded_file(m, path, cap)
+            cap = caption if i == 0 else None
+            await send_downloaded_file(m, path, cap)
         finally:
             shutil.rmtree(os.path.dirname(path), ignore_errors=True)
     if OWNER_ID is None or m.from_user.id != OWNER_ID:
