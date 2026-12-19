@@ -751,8 +751,15 @@ def has_permission(user_id: int, permission: str) -> bool:
 
 
 def data_owner_id(user_id: int) -> int:
-    """Возвращает владельца данных для владельца и назначенных администраторов."""
-    return OWNER_ID if OWNER_ID is not None else user_id
+    """Возвращает ID владельца данных, к которому привязан администратор."""
+    if OWNER_ID is not None:
+        return OWNER_ID
+    if is_owner(user_id):
+        return user_id
+    row = db.execute(
+        "SELECT added_by FROM bot_admins WHERE user_id=?", (user_id,)
+    ).fetchone()
+    return int(row[0]) if row else user_id
 
 def admin_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -763,7 +770,7 @@ def admin_keyboard():
 @dp.message(Command("admins"))
 async def manage_admins_command(m: Message):
     if not is_owner(m.from_user.id): return await m.answer("⛔ Только владелец может управлять администраторами.")
-    await m.answer("👮 Администраторы\\nДобавить: /admin_add @username или /admin_add ID\\nПрава: /admin_rights ID users,broadcast,history\\nУдалить: /admin_remove ID\\nДоступные права: "+", ".join(sorted(ADMIN_PERMISSIONS)),reply_markup=admin_keyboard())
+    await m.answer("👮 Администраторы\nДобавить: /admin_add @username или /admin_add ID\nПрава: /admin_rights ID users,broadcast,history\nУдалить: /admin_remove ID\nДоступные права: "+", ".join(sorted(ADMIN_PERMISSIONS)),reply_markup=admin_keyboard())
 
 @dp.message(Command("admin_add"))
 async def admin_add_command(m: Message):
@@ -782,7 +789,7 @@ async def admin_add_command(m: Message):
     if is_owner(user_id): return await m.answer("Этот пользователь уже владелец.")
     db.execute("INSERT INTO bot_admins(user_id,username,permissions,added_by,added_at) VALUES(?,?,'[]',?,?) ON CONFLICT(user_id) DO UPDATE SET username=excluded.username",(user_id,username,m.from_user.id,int(time.time())))
     db.commit(); audit("admin_add",user_id,"Добавлен администратор")
-    await m.answer(f"✅ Добавлен администратор. ID: <code>{user_id}</code>\\nВыдай права: /admin_rights {user_id} users,broadcast",parse_mode="HTML")
+    await m.answer(f"✅ Добавлен администратор. ID: <code>{user_id}</code>\nВыдай права: /admin_rights {user_id} users,broadcast",parse_mode="HTML")
 
 @dp.message(Command("admin_remove"))
 async def admin_remove_command(m: Message):
@@ -796,10 +803,10 @@ async def admin_remove_command(m: Message):
 async def admin_rights_command(m: Message):
     if not is_owner(m.from_user.id): return await m.answer("⛔ Только владелец может менять права.")
     p=(m.text or "").split(maxsplit=2)
-    if len(p)<3 or not p[1].isdigit(): return await m.answer("Формат: /admin_rights ID users,broadcast\\nДля снятия всех прав: /admin_rights ID none")
+    if len(p)<3 or not p[1].isdigit(): return await m.answer("Формат: /admin_rights ID users,broadcast\nДля снятия всех прав: /admin_rights ID none")
     uid=int(p[1]); raw=p[2].strip().lower(); rights=set() if raw=="none" else {x.strip() for x in raw.split(",") if x.strip()}
     invalid=rights-ADMIN_PERMISSIONS
-    if invalid: return await m.answer("Неизвестные права: "+", ".join(sorted(invalid))+"\\nДопустимые: "+", ".join(sorted(ADMIN_PERMISSIONS)))
+    if invalid: return await m.answer("Неизвестные права: "+", ".join(sorted(invalid))+"\nДопустимые: "+", ".join(sorted(ADMIN_PERMISSIONS)))
     if not db.execute("SELECT 1 FROM bot_admins WHERE user_id=?",(uid,)).fetchone(): return await m.answer("Администратор не найден.")
     import json
     db.execute("UPDATE bot_admins SET permissions=? WHERE user_id=?",(json.dumps(sorted(rights)),uid)); db.commit(); audit("admin_rights",uid,",".join(sorted(rights)) or "none")
@@ -810,7 +817,7 @@ async def admins_callback(c: CallbackQuery):
     if not is_owner(c.from_user.id): return await c.answer("Только владелец.",show_alert=True)
     action=c.data.split(":",1)[1]
     if action=="add_help":
-        await c.message.edit_text("Добавить: /admin_add @username или /admin_add ID\\nПрава: /admin_rights ID users,broadcast,history\\nУдалить: /admin_remove ID",reply_markup=admin_keyboard())
+        await c.message.edit_text("Добавить: /admin_add @username или /admin_add ID\nПрава: /admin_rights ID users,broadcast,history\nУдалить: /admin_remove ID",reply_markup=admin_keyboard())
     elif action=="list":
         rows=db.execute("SELECT user_id,username,permissions FROM bot_admins ORDER BY added_at DESC").fetchall()
         import json
@@ -818,8 +825,8 @@ async def admins_callback(c: CallbackQuery):
         for uid,username,raw in rows:
             try: rights=", ".join(json.loads(raw or "[]")) or "нет прав"
             except Exception: rights="ошибка данных"
-            lines.append(f"• <code>{uid}</code> @{html.escape(username or 'без username')}\\n  Права: {html.escape(rights)}")
-        await c.message.edit_text("👮 Администраторы\\n\\n"+("\\n".join(lines) if lines else "Список пуст."),parse_mode="HTML",reply_markup=admin_keyboard())
+            lines.append(f"• <code>{uid}</code> @{html.escape(username or 'без username')}\n  Права: {html.escape(rights)}")
+        await c.message.edit_text("👮 Администраторы\n\n"+("\n".join(lines) if lines else "Список пуст."),parse_mode="HTML",reply_markup=admin_keyboard())
     await c.answer()
 
 def merge_imported_database(source_path: str) -> tuple[str, dict]:
@@ -1507,9 +1514,9 @@ async def panel_action(c: CallbackQuery):
         if not is_owner(c.from_user.id):
             return await c.answer("Только владелец может управлять администраторами.", show_alert=True)
         await c.message.edit_text(
-            "👮 Администраторы\\nДобавить: /admin_add @username или /admin_add ID"
-            "\\nПрава: /admin_rights ID users,broadcast,history"
-            "\\nУдалить: /admin_remove ID",
+            "👮 Администраторы\nДобавить: /admin_add @username или /admin_add ID"
+            "\nПрава: /admin_rights ID users,broadcast,history"
+            "\nУдалить: /admin_remove ID",
             reply_markup=admin_keyboard(),
         )
         await c.answer()
