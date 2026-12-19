@@ -1438,6 +1438,8 @@ async def panel_action(c: CallbackQuery):
     action = c.data.split(":",1)[1]
     if action in {"admins", "export"} and not is_owner(c.from_user.id):
         return await c.answer("Это действие доступно только владельцу.", show_alert=True)
+    # Сразу закрываем индикатор ожидания Telegram после нажатия кнопки.
+    await c.answer()
     lang = get_lang(c.message.chat.id)
     if action == "admins":
         rows = db.execute("SELECT user_id, added_by, created_at FROM bot_admins ORDER BY created_at").fetchall()
