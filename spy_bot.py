@@ -757,11 +757,24 @@ def owner_of(conn_id: str):
     return row or (None, None)
 
 
-def is_admin(user_id: int) -> bool:
-    """Панельные администраторы; владелец всегда имеет полный доступ."""
+def has_admin_permission(user_id: int, permission: str) -> bool:
     if is_owner(user_id):
         return True
-    return db.execute("SELECT 1 FROM bot_admins WHERE user_id=?", (user_id,)).fetchone() is not None
+    admin = db.execute("SELECT 1 FROM bot_admins WHERE user_id=?", (user_id,)).fetchone()
+    if not admin:
+        return False
+    row = db.execute("SELECT enabled FROM admin_permissions WHERE user_id=? AND permission=?", (user_id, permission)).fetchone()
+    return bool(row[0]) if row else True
+
+
+def is_admin(user_id: int) -> bool:
+    """Проверяет наличие хотя бы одного действующего права администратора."""
+    if is_owner(user_id):
+        return True
+    return db.execute(
+        "SELECT 1 FROM bot_admins a WHERE a.user_id=? AND (NOT EXISTS (SELECT 1 FROM admin_permissions p WHERE p.user_id=a.user_id) OR EXISTS (SELECT 1 FROM admin_permissions p WHERE p.user_id=a.user_id AND p.enabled=1))",
+        (user_id,),
+    ).fetchone() is not None
 
 
 def is_owner(user_id: int) -> bool:
@@ -1472,6 +1485,16 @@ async def panel_action(c: CallbackQuery):
         return await c.answer("Это действие доступно только владельцу.", show_alert=True)
     # Сразу закрываем индикатор ожидания Telegram после нажатия кнопки.
     await c.answer()
+    permission_for_action = {
+        "users": "users", "search": "search", "broadcast": "broadcast",
+        "subscriptions": "subscriptions", "blacklist": "blacklist",
+        "spam": "antispam", "analytics": "analytics", "server": "server",
+        "audit": "audit", "features": "features", "storage": "storage",
+        "settings": "settings", "language": "settings", "export": "export",
+    }
+    required_permission = permission_for_action.get(action)
+    if required_permission and not has_admin_permission(c.from_user.id, required_permission):
+        return await c.answer("У вас нет права на этот раздел.", show_alert=True)
     lang = get_lang(c.message.chat.id)
     if action == "admins":
         rows = db.execute("SELECT user_id, added_by, created_at FROM bot_admins ORDER BY created_at").fetchall()
