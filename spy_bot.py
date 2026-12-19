@@ -1317,11 +1317,11 @@ async def send_downloaded_file(target, path: str, caption: str | None, instagram
         # If compression did not produce an uploadable file, return a clear error
         # rather than retrying the oversized original and producing Request Entity Too Large.
         if not os.path.isfile(mp4_path) or os.path.getsize(mp4_path) <= 0:
-            if instagram and file_size <= 49 * 1024 * 1024:
+            if instagram and 0 < file_size <= 49 * 1024 * 1024:
                 logging.warning(
-                    "Instagram transcode failed; sending original as a document (%s bytes)", file_size
+                    "Instagram transcode failed; sending original video (%s bytes)", file_size
                 )
-                await send_document(FSInputFile(path), caption=caption)
+                await send_video(FSInputFile(path), caption=caption)
                 return
             raise RuntimeError("Не удалось подготовить видеофайл для отправки в Telegram.")
 
