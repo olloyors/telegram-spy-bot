@@ -229,7 +229,7 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
             if fmt:
                 attempt_opts["format"] = fmt
             try:
-                with YoutubeDL(attempt_opts) as ydl:
+                with YoutubeDL(_with_local_cookies(attempt_opts)) as ydl:
                     info = ydl.extract_info(url, download=True)
                     entries = [e for e in info.get("entries", []) if e] if info.get("entries") else [info]
                     files = []
@@ -273,7 +273,7 @@ async def available_youtube_qualities(url: str) -> list[int]:
     loop = asyncio.get_running_loop()
     def _probe():
         opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True}
-        with YoutubeDL(opts) as ydl:
+        with YoutubeDL(_with_local_cookies(opts)) as ydl:
             info = ydl.extract_info(url, download=False)
         heights = {int(f["height"]) for f in info.get("formats", [])
                    if f.get("height") and f.get("vcodec") != "none"}
@@ -338,7 +338,7 @@ async def download_audio(query_or_url: str) -> tuple[str, dict]:
         last_error = None
         for attempt in range(1, 4):
             try:
-                with YoutubeDL(opts) as ydl:
+                with YoutubeDL(_with_local_cookies(opts)) as ydl:
                     info = ydl.extract_info(query_or_url, download=True)
                     if "entries" in info:
                         info = next((entry for entry in info["entries"] if entry), None)
@@ -2369,7 +2369,7 @@ async def download_audio_native(url: str) -> tuple[str, dict]:
             "socket_timeout": 30, "retries": 3, "fragment_retries": 3,
             "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]",
         }
-        with YoutubeDL(opts) as ydl:
+        with YoutubeDL(_with_local_cookies(opts)) as ydl:
             info = ydl.extract_info(url, download=True)
             if info and info.get("entries"):
                 info = next((entry for entry in info["entries"] if entry), None)
@@ -2405,7 +2405,7 @@ async def search_music_candidates(query: str, page: int = 0) -> list[dict]:
             "quiet": True, "no_warnings": True, "skip_download": True,
             "extract_flat": "in_playlist", "socket_timeout": 20,
         }
-        with YoutubeDL(options) as ydl:
+        with YoutubeDL(_with_local_cookies(options)) as ydl:
             for prefix, source in (("scsearch10:", "SoundCloud"), ("ytsearch10:", "YouTube")):
                 try:
                     data = ydl.extract_info(prefix + query, download=False)
