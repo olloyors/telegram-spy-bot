@@ -1110,7 +1110,19 @@ def panel_keyboard():
 
 
 def features_keyboard():
-    names = [("media", "📥 Загрузка медиа"), ("mp3", "🎵 MP3"), ("monitor", "🕵️ Отслеживание правок/удалений"), ("alerts", "🚨 Оповещения сервера")]
+    names = [
+        ("media", "📥 Все загрузки медиа"),
+        ("platform_youtube", "▶️ YouTube"),
+        ("platform_instagram", "📸 Instagram"),
+        ("platform_tiktok", "🎵 TikTok"),
+        ("platform_pinterest", "📌 Pinterest"),
+        ("platform_threads", "🧵 Threads"),
+        ("platform_twitter", "𝕏 X / Twitter"),
+        ("platform_vk", "🔵 VK"),
+        ("mp3", "🎧 MP3"),
+        ("monitor", "🕵️ Отслеживание правок/удалений"),
+        ("alerts", "🚨 Оповещения сервера"),
+    ]
     rows = [[InlineKeyboardButton(text=f"{'🟢' if setting(k) else '⚪'} {name}", callback_data=f"toggle:{k}")] for k,name in names]
     rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -1263,7 +1275,7 @@ async def toggle_feature(c: CallbackQuery):
     if not is_owner(c.from_user.id):
         return await c.answer("Доступ запрещён", show_alert=True)
     key = c.data.split(":",1)[1]
-    if key not in {"media","mp3","monitor","alerts"}:
+    if key not in {"media","platform_youtube","platform_instagram","platform_tiktok","platform_pinterest","platform_threads","platform_twitter","platform_vk","mp3","monitor","alerts"}:
         return await c.answer()
     set_setting(key, not setting(key))
     await c.message.edit_reply_markup(reply_markup=features_keyboard())
@@ -2085,6 +2097,14 @@ async def on_social_link(m: Message):
         ("Instagram", INSTAGRAM_RE), ("TikTok", TIKTOK_RE), ("YouTube", YOUTUBE_RE),
         ("Pinterest", PINTEREST_RE), ("Threads", THREADS_RE), ("X/Twitter", TWITTER_RE), ("VK", VK_RE)
     ] if pattern.search(url)), "Other")
+    platform_setting = {
+        "YouTube": "platform_youtube", "Instagram": "platform_instagram",
+        "TikTok": "platform_tiktok", "Pinterest": "platform_pinterest",
+        "Threads": "platform_threads", "X/Twitter": "platform_twitter",
+        "VK": "platform_vk",
+    }.get(service)
+    if platform_setting and not setting(platform_setting):
+        return await m.answer(f"Загрузка с платформы {service} временно отключена администратором.")
     if YOUTUBE_RE.search(url):
         try:
             heights = await available_youtube_qualities(url)
@@ -2181,6 +2201,14 @@ async def on_message(m: Message):
             ("Instagram", INSTAGRAM_RE), ("TikTok", TIKTOK_RE), ("YouTube", YOUTUBE_RE),
             ("Pinterest", PINTEREST_RE), ("Threads", THREADS_RE), ("X/Twitter", TWITTER_RE), ("VK", VK_RE)
         ] if pattern.search(match.group(0))), "Other")
+        platform_setting = {
+            "YouTube": "platform_youtube", "Instagram": "platform_instagram",
+            "TikTok": "platform_tiktok", "Pinterest": "platform_pinterest",
+            "Threads": "platform_threads", "X/Twitter": "platform_twitter",
+            "VK": "platform_vk",
+        }.get(service)
+        if platform_setting and not setting(platform_setting):
+            return
         try:
             files, meta = await download_media(match.group(0))
             record_service(service, True)
