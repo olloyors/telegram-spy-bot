@@ -997,7 +997,8 @@ async def send_downloaded_file(target, path: str, caption: str | None):
         await send_photo(FSInputFile(path), caption=caption)
     except TelegramBadRequest:
         # Файл не похож на обычное фото (webp/повреждён/необычный формат) —
-        # присылаем как документ, чтобы не потерять медиа.        await send_document(FSInputFile(path), caption=caption)
+        # присылаем как документ, чтобы не потерять медиа.
+        await send_document(FSInputFile(path), caption=caption)
 
 
 def build_meta_caption(meta: dict, lang: str, prefix: str = "") -> str:
