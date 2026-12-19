@@ -330,6 +330,9 @@ async def download_audio(query_or_url: str) -> tuple[str, dict]:
     ACTIVE_DOWNLOADS += 1
     try:
         return await loop.run_in_executor(None, _run)
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
     finally:
         ACTIVE_DOWNLOADS = max(0, ACTIVE_DOWNLOADS - 1)
 
