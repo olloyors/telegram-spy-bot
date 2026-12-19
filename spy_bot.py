@@ -749,6 +749,11 @@ def admin_permissions(user_id: int) -> set[str]:
 def has_permission(user_id: int, permission: str) -> bool:
     return is_owner(user_id) or permission in admin_permissions(user_id)
 
+
+def data_owner_id(user_id: int) -> int:
+    """Возвращает владельца данных для владельца и назначенных администраторов."""
+    return OWNER_ID if OWNER_ID is not None else user_id
+
 def admin_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="➕ Добавить администратора",callback_data="admins:add_help")],
@@ -1498,6 +1503,17 @@ async def on_panel(m: Message):
 @dp.callback_query(F.data.startswith("panel:"))
 async def panel_action(c: CallbackQuery):
     action = c.data.split(":",1)[1]
+    if action == "admins":
+        if not is_owner(c.from_user.id):
+            return await c.answer("Только владелец может управлять администраторами.", show_alert=True)
+        await c.message.edit_text(
+            "👮 Администраторы\\nДобавить: /admin_add @username или /admin_add ID"
+            "\\nПрава: /admin_rights ID users,broadcast,history"
+            "\\nУдалить: /admin_remove ID",
+            reply_markup=admin_keyboard(),
+        )
+        await c.answer()
+        return
     panel_permissions = {
         "home": "panel", "settings": "settings", "language": "settings",
         "features": "features", "storage": "storage", "users": "users",
@@ -1605,7 +1621,7 @@ async def panel_action(c: CallbackQuery):
         lines += [f"• {fmt_date(ts)} — {html.escape(act)} {target or ''} {html.escape(details or '')}" for act,target,details,ts in rows] or ["Записей пока нет."]
         await c.message.edit_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Обновить",callback_data="panel:audit")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
     elif action == "export":
-        rows = db.execute("SELECT conn_id,chat_id,msg_id,sender,text,mtype,file_id FROM msgs WHERE conn_id IN (SELECT conn_id FROM owners WHERE owner_id=?) ORDER BY chat_id,msg_id", (c.from_user.id,)).fetchall()
+        rows = db.execute("SELECT conn_id,chat_id,msg_id,sender,text,mtype,file_id FROM msgs WHERE conn_id IN (SELECT conn_id FROM owners WHERE owner_id=?) ORDER BY chat_id,msg_id", (data_owner_id(c.from_user.id),)).fetchall()
         buf = io.StringIO(); writer = csv.writer(buf); writer.writerow(["connection_id","chat_id","message_id","sender","text","media_type","telegram_file_id"]); writer.writerows(rows)
         data = io.BytesIO(buf.getvalue().encode("utf-8-sig")); data.name = "message_history.csv"
         await bot.send_document(c.message.chat.id, FSInputFile(data, filename="message_history.csv"), caption=f"Экспорт истории: {len(rows)} записей")
@@ -1887,7 +1903,7 @@ async def on_contacts(m: Message):
     rows = db.execute(
         "SELECT DISTINCT chat_id, sender FROM msgs WHERE conn_id IN "
         "(SELECT conn_id FROM owners WHERE owner_id=?)",
-        (m.from_user.id,),
+        (data_owner_id(m.from_user.id),),
     ).fetchall()
     if not rows:
         await m.answer(t("no_contacts", lang))
@@ -1916,7 +1932,7 @@ async def on_history(m: Message):
         "SELECT msg_id, sender, text, mtype, file_id FROM msgs "
         "WHERE chat_id=? AND conn_id IN (SELECT conn_id FROM owners WHERE owner_id=?) "
         "ORDER BY msg_id",
-        (target_chat_id, m.from_user.id),
+        (target_chat_id, data_owner_id(m.from_user.id)),
     ).fetchall()
     if not rows:
         await m.answer(t("no_history", lang))
@@ -1954,7 +1970,7 @@ async def on_search(m: Message):
         "SELECT sender, chat_id, text FROM msgs "
         "WHERE text LIKE ? AND conn_id IN (SELECT conn_id FROM owners WHERE owner_id=?) "
         "ORDER BY chat_id, msg_id",
-        (f"%{query}%", m.from_user.id),
+        (f"%{query}%", data_owner_id(m.from_user.id)),
     ).fetchall()
     if not rows:
         await m.answer(t("no_search_results", lang).format(query=html.escape(query)))
@@ -1991,7 +2007,7 @@ async def on_stats(m: Message):
             target_chat_id = None  # игнорируем мусор в аргументе, показываем по всем чатам
 
     base_where = "conn_id IN (SELECT conn_id FROM owners WHERE owner_id=?)"
-    params = [m.from_user.id]
+    params = [data_owner_id(m.from_user.id)]
     if target_chat_id is not None:
         base_where += " AND chat_id=?"
         params.append(target_chat_id)
