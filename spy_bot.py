@@ -109,6 +109,25 @@ def _with_local_cookies(options: dict) -> dict:
     return configured
 
 
+def _with_platform_cookies(options: dict, url: str) -> dict:
+    """Выбирает отдельный cookies-файл Instagram; для остальных платформ сохраняет прежнюю логику."""
+    configured = dict(options)
+    if INSTAGRAM_RE.search(url):
+        candidates = (
+            os.getenv("INSTAGRAM_COOKIE_FILE", "/data/instagram_cookies.txt"),
+            "/data/instagram_cookies.txt",
+            "/app/instagram_cookies.txt",
+            "/app/cookies.txt",
+            "cookies.txt",
+        )
+        for candidate in candidates:
+            if candidate and os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+                configured["cookiefile"] = candidate
+                break
+        return configured
+    return _with_local_cookies(configured)
+
+
 def clean_error(e: Exception) -> str:
     """Убирает ANSI-коды цвета и обрезает длинный текст ошибки yt-dlp."""
     text = ANSI_RE.sub("", str(e)).strip()
@@ -250,7 +269,7 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
             if fmt:
                 attempt_opts["format"] = fmt
             try:
-                with YoutubeDL(_with_local_cookies(attempt_opts)) as ydl:
+                with YoutubeDL(_with_platform_cookies(attempt_opts, url)) as ydl:
                     info = ydl.extract_info(url, download=True)
                     entries = [e for e in info.get("entries", []) if e] if info.get("entries") else [info]
                     files = []
