@@ -1240,6 +1240,15 @@ async def send_downloaded_file(target, path: str, caption: str | None, instagram
     file_size = os.path.getsize(path) if os.path.isfile(path) else 0
     needs_transcode = False
 
+    if is_video and instagram:
+        # Instagram: не запускаем проблемное перекодирование; отправляем исходный файл.
+        # Если Telegram не примет его как видео, отправляем как документ, сохраняя файл.
+        try:
+            await send_video(FSInputFile(path), caption=caption)
+        except TelegramBadRequest:
+            await send_document(FSInputFile(path), caption=caption)
+        return
+
     if is_video:
         # Like the supplied client plugin: do not re-encode an already compatible original.
         video_codec = audio_codec = None
