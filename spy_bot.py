@@ -1809,7 +1809,7 @@ async def storage_cleanup(c: CallbackQuery):
     cutoff = int(time.time()) - 180*86400
     # Сначала очищаем старые события; историю сообщений без даты не удаляем автоматически.
     cur = db.execute("DELETE FROM events WHERE ts < ?", (cutoff,)); db.commit()
-    await c.message.edit_text(f"🧹 Удалено старых событий: {cur.rowcount}. История сообщений сохранена.", reply_markup=panel_keyboard())
+    await c.message.edit_text(f"🧹 Удалено старых событий: {cur.rowcount}. История сообщений сохранена.", reply_markup=panel_keyboard(c.from_user.id))
     await c.answer()
 
 
