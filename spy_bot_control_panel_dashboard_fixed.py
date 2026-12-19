@@ -2318,6 +2318,44 @@ async def on_social_link(m: Message):
     await status.delete()
 
 
+async def download_audio_native(url: str) -> tuple[str, dict]:
+    """Скачивает исходный MP3/M4A без FFmpeg, если источник отдаёт такой формат."""
+    tmp_dir = tempfile.mkdtemp(prefix="audio_native_")
+    loop = asyncio.get_running_loop()
+
+    def _run():
+        opts = {
+            "outtmpl": os.path.join(tmp_dir, "%(id)s.%(ext)s"),
+            "quiet": True, "no_warnings": True, "noplaylist": True,
+            "socket_timeout": 30, "retries": 3, "fragment_retries": 3,
+            "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]",
+        }
+        with YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if info and info.get("entries"):
+                info = next((entry for entry in info["entries"] if entry), None)
+            if not info:
+                raise ValueError("Источник не вернул аудиофайл")
+            candidate = info.get("filepath") or ydl.prepare_filename(info)
+            if not os.path.isfile(candidate):
+                files = [os.path.join(tmp_dir, name) for name in os.listdir(tmp_dir)]
+                candidate = next((p for p in files if os.path.isfile(p)), "")
+            if not candidate or not os.path.isfile(candidate) or os.path.getsize(candidate) == 0:
+                raise FileNotFoundError("Аудиофайл не создан")
+            if os.path.splitext(candidate)[1].lower() not in (".m4a", ".mp3"):
+                raise ValueError("Источник не предоставил совместимый MP3/M4A без конвертации")
+            return candidate, {
+                "title": info.get("title") or "",
+                "author": info.get("uploader") or info.get("artist") or info.get("channel") or "",
+            }
+
+    try:
+        return await loop.run_in_executor(None, _run)
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
 async def search_music_candidates(query: str) -> list[dict]:
     """Ищет варианты в YouTube и SoundCloud без скачивания на этапе поиска."""
     loop = asyncio.get_running_loop()
@@ -2408,7 +2446,12 @@ async def on_music_search_text(m: Message):
         last_error = None
         for item in candidates[:6]:
             try:
-                path, meta = await download_audio(item["url"])
+                try:
+                    path, meta = await download_audio(item["url"])
+                except Exception as convert_error:
+                    if "ffmpeg" not in str(convert_error).lower():
+                        raise
+                    path, meta = await download_audio_native(item["url"])
                 title = meta.get("title") or item["title"]
                 author = meta.get("author") or item["author"]
                 await m.answer_audio(
