@@ -508,6 +508,11 @@ def ensure_column(table, column, definition):
     if column not in cols:
         db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
+# Миграция старой таблицы администраторов: существующие записи сохраняются.
+ensure_column("bot_admins", "added_by", "INTEGER NOT NULL DEFAULT 0")
+ensure_column("bot_admins", "created_at", "INTEGER NOT NULL DEFAULT 0")
+db.commit()
+
 # Индивидуальные права пользователей и дневные лимиты скачиваний.
 db.execute("""CREATE TABLE IF NOT EXISTS user_limits (
     user_id INTEGER PRIMARY KEY,
@@ -1547,7 +1552,7 @@ async def panel_action(c: CallbackQuery):
         buf = io.StringIO(); writer = csv.writer(buf); writer.writerow(["connection_id","chat_id","message_id","sender","text","media_type","telegram_file_id"]); writer.writerows(rows)
         data = io.BytesIO(buf.getvalue().encode("utf-8-sig")); data.name = "message_history.csv"
         await bot.send_document(c.message.chat.id, FSInputFile(data, filename="message_history.csv"), caption=f"Экспорт истории: {len(rows)} записей")
-    await c.answer()
+
 
 
 @dp.message(Command("admins"))
