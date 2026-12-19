@@ -2356,36 +2356,41 @@ async def download_audio_native(url: str) -> tuple[str, dict]:
         raise
 
 
-async def search_music_candidates(query: str) -> list[dict]:
-    """Ищет варианты в YouTube и SoundCloud без скачивания на этапе поиска."""
+async def search_music_candidates(query: str, page: int = 0) -> list[dict]:
+    """Ищет до 10 вариантов на странице в YouTube и SoundCloud."""
     loop = asyncio.get_running_loop()
 
     def _search():
-        found = []
+        found, seen = [], set()
         options = {
             "quiet": True, "no_warnings": True, "skip_download": True,
             "extract_flat": "in_playlist", "socket_timeout": 20,
         }
         with YoutubeDL(options) as ydl:
-            for prefix, source in (("ytsearch5:", "YouTube"), ("scsearch5:", "SoundCloud")):
+            for prefix, source in (("ytsearch10:", "YouTube"), ("scsearch10:", "SoundCloud")):
                 try:
                     data = ydl.extract_info(prefix + query, download=False)
-                    for item in (data or {}).get("entries") or []:
+                    entries = (data or {}).get("entries") or []
+                    for item in entries:
                         if not item:
                             continue
                         url = item.get("webpage_url") or item.get("url")
                         if url and not str(url).startswith(("http://", "https://")):
                             url = ("https://www.youtube.com/watch?v=" + str(url)
                                    if source == "YouTube" else "https://soundcloud.com/" + str(url))
-                        if url:
-                            found.append({
-                                "url": url, "source": source,
-                                "title": item.get("title") or query,
-                                "author": item.get("uploader") or item.get("channel") or "",
-                            })
+                        if not url or url in seen:
+                            continue
+                        seen.add(url)
+                        found.append({
+                            "url": url, "source": source,
+                            "title": item.get("title") or query,
+                            "author": item.get("uploader") or item.get("channel") or "",
+                            "duration": item.get("duration"),
+                        })
                 except Exception as exc:
                     logging.info("%s search unavailable: %s", source, clean_error(exc))
-        return found
+        start = page * 10
+        return found[start:start + 10]
 
     return await loop.run_in_executor(None, _search)
 
@@ -2403,9 +2408,49 @@ def music_search_links(query: str) -> str:
     )
 
 
+PENDING_MUSIC_SEARCHES = {}
+
+
+def music_duration_label(seconds):
+    if not seconds:
+        return "--:--"
+    seconds = int(seconds)
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+def music_results_keyboard(chat_id: int, page: int, count: int):
+    rows = []
+    for start in range(0, min(count, 10), 5):
+        rows.append([
+            InlineKeyboardButton(
+                text=str(i + 1),
+                callback_data=f"music:pick:{chat_id}:{page}:{i}",
+            )
+            for i in range(start, min(start + 5, count, 10))
+        ])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"music:page:{chat_id}:{page-1}"))
+    nav.append(InlineKeyboardButton(text="❌", callback_data=f"music:cancel:{chat_id}"))
+    nav.append(InlineKeyboardButton(text="➡️", callback_data=f"music:page:{chat_id}:{page+1}"))
+    rows.append(nav)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def music_results_text(query: str, items: list[dict], page: int):
+    lines = [f"🔎 <b>{html.escape(query)}</b>\n"]
+    for i, item in enumerate(items, 1):
+        title = html.escape(item.get("title") or query)
+        author = html.escape(item.get("author") or item.get("source") or "")
+        duration = music_duration_label(item.get("duration"))
+        lines.append(f"{i}. {title}" + (f" — {author}" if author else "") + f"  {duration}")
+    lines.append(f"\nСтраница {page + 1}. Выберите номер композиции:")
+    return "\n".join(lines)
+
+
 @dp.message(lambda m: m.text and not m.text.startswith("/") and not ANY_LINK_RE.search(m.text) and len(m.text.strip()) >= 2)
 async def on_music_search_text(m: Message):
-    """Ищет текстовый запрос в нескольких источниках; отправляет аудио, если загрузка доступна."""
+    """Показывает список найденных композиций с выбором номера, как в музыкальном боте."""
     if m.chat.type != "private":
         return
     register_user(m.from_user)
@@ -2418,73 +2463,111 @@ async def on_music_search_text(m: Message):
     if len(query) > 120:
         return await m.answer("Слишком длинный запрос. Напишите название песни или исполнителя короче.")
 
-    status = await m.answer("🔎 Ищу в YouTube, SoundCloud и музыкальных каталогах…")
-    path = None
+    status = await m.answer("🔎 Ищу композиции…")
     try:
-        candidates = await search_music_candidates(query)
-
-        # Jamendo остаётся дополнительным каталогом независимой музыки,
-        # но не является обязательным источником и не блокирует остальные.
-        if os.environ.get("JAMENDO_CLIENT_ID", "").strip():
-            try:
-                path, meta = await search_jamendo_track(query)
-                caption = f"🎵 {meta['title']} — {meta['author']}\\nИсточник: Jamendo"
-                if meta.get("url"):
-                    caption += f"\\n{meta['url']}"
-                if meta.get("license"):
-                    caption += f"\\nЛицензия: {meta['license']}"
-                await m.answer_audio(FSInputFile(path), title=meta["title"][:64],
-                                     performer=meta["author"][:64], caption=caption[:1024])
-                record_service("Music search", True)
-                if OWNER_ID is None or m.from_user.id != OWNER_ID:
-                    record_user_download(m.from_user.id, service="Music search")
-                await status.delete()
-                return
-            except Exception as exc:
-                logging.info("Jamendo fallback skipped: %s", clean_error(exc))
-
-        last_error = None
-        for item in candidates[:6]:
-            try:
-                try:
-                    path, meta = await download_audio(item["url"])
-                except Exception as convert_error:
-                    if "ffmpeg" not in str(convert_error).lower():
-                        raise
-                    path, meta = await download_audio_native(item["url"])
-                title = meta.get("title") or item["title"]
-                author = meta.get("author") or item["author"]
-                await m.answer_audio(
-                    FSInputFile(path), title=title[:64] or None,
-                    performer=author[:64] or None,
-                    caption=f"🎵 {title}\\nИсточник: {item['source']}"[:1024],
-                )
-                record_service("Music search", True)
-                if OWNER_ID is None or m.from_user.id != OWNER_ID:
-                    record_user_download(m.from_user.id, service="Music search")
-                await status.delete()
-                return
-            except Exception as exc:
-                last_error = exc
-                if path:
-                    shutil.rmtree(os.path.dirname(path), ignore_errors=True)
-                    path = None
-                logging.info("Audio candidate failed (%s): %s", item["source"], clean_error(exc))
-
-        record_service("Music search", False)
-        if last_error:
-            record_error("music_search", last_error)
-        message = music_search_links(query)
-        if last_error and "ffmpeg" in str(last_error).lower():
-            message = "На сервере пока не установлен FFmpeg, поэтому преобразование в MP3 недоступно.\\n\\n" + message
-        await status.edit_text(message, disable_web_page_preview=True)
+        items = await search_music_candidates(query, 0)
+        if not items:
+            await status.edit_text(music_search_links(query), disable_web_page_preview=True)
+            return
+        PENDING_MUSIC_SEARCHES[m.chat.id] = {
+            "user_id": m.from_user.id, "query": query, "page": 0, "items": items,
+        }
+        await status.edit_text(
+            music_results_text(query, items, 0),
+            parse_mode="HTML",
+            reply_markup=music_results_keyboard(m.chat.id, 0, len(items)),
+            disable_web_page_preview=True,
+        )
     except Exception as exc:
-        record_service("Music search", False)
         record_error("music_search", exc)
         await status.edit_text(music_search_links(query), disable_web_page_preview=True)
-    finally:
-        if path:
-            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+
+
+@dp.callback_query(F.data.startswith("music:"))
+async def music_search_callback(c: CallbackQuery):
+    parts = c.data.split(":")
+    action = parts[1]
+    try:
+        chat_id = int(parts[2])
+    except (IndexError, ValueError):
+        return await c.answer("Запрос устарел.", show_alert=True)
+    if c.from_user.id != chat_id:
+        return await c.answer("Это меню поиска другого пользователя.", show_alert=True)
+    state = PENDING_MUSIC_SEARCHES.get(chat_id)
+    if not state or state["user_id"] != c.from_user.id:
+        return await c.answer("Результаты устарели. Отправьте запрос ещё раз.", show_alert=True)
+
+    if action == "cancel":
+        PENDING_MUSIC_SEARCHES.pop(chat_id, None)
+        await c.message.edit_text("Поиск музыки отменён.")
+        return await c.answer()
+
+    if action == "page":
+        try:
+            page = max(0, int(parts[3]))
+        except (IndexError, ValueError):
+            return await c.answer("Некорректная страница.", show_alert=True)
+        await c.answer("Загружаю…")
+        try:
+            items = await search_music_candidates(state["query"], page)
+            if not items:
+                return await c.answer("Больше результатов нет.", show_alert=True)
+            state.update({"page": page, "items": items})
+            await c.message.edit_text(
+                music_results_text(state["query"], items, page),
+                parse_mode="HTML",
+                reply_markup=music_results_keyboard(chat_id, page, len(items)),
+                disable_web_page_preview=True,
+            )
+        except Exception as exc:
+            record_error("music_search_page", exc)
+            await c.answer("Не удалось загрузить страницу.", show_alert=True)
+        return
+
+    if action == "pick":
+        try:
+            page, index = int(parts[3]), int(parts[4])
+        except (IndexError, ValueError):
+            return await c.answer("Некорректный выбор.", show_alert=True)
+        if page != state["page"] or index < 0 or index >= len(state["items"]):
+            return await c.answer("Результат устарел. Выполните поиск заново.", show_alert=True)
+        item = state["items"][index]
+        await c.answer("Скачиваю выбранную композицию…")
+        await c.message.edit_text(
+            f"⏳ Загружаю: {html.escape(item.get('title') or state['query'])}",
+            parse_mode="HTML",
+        )
+        path = None
+        try:
+            try:
+                path, meta = await download_audio(item["url"])
+            except Exception as convert_error:
+                if "ffmpeg" not in str(convert_error).lower():
+                    raise
+                path, meta = await download_audio_native(item["url"])
+            title = meta.get("title") or item.get("title") or state["query"]
+            author = meta.get("author") or item.get("author") or ""
+            await c.message.answer_audio(
+                FSInputFile(path), title=title[:64] or None,
+                performer=author[:64] or None,
+                caption=f"🎵 {html.escape(title)}\nИсточник: {item['source']}"[:1024],
+            )
+            record_service("Music search", True)
+            if OWNER_ID is None or c.from_user.id != OWNER_ID:
+                record_user_download(c.from_user.id, service="Music search")
+            PENDING_MUSIC_SEARCHES.pop(chat_id, None)
+            await c.message.delete()
+        except Exception as exc:
+            record_service("Music search", False)
+            record_error("music_search_download", exc)
+            await c.message.edit_text(
+                "Не удалось получить аудиофайл из выбранного результата. Выберите другой вариант или откройте ссылку:\n"
+                + html.escape(item["url"]),
+                disable_web_page_preview=True,
+            )
+        finally:
+            if path:
+                shutil.rmtree(os.path.dirname(path), ignore_errors=True)
 
 
 @dp.business_connection()
