@@ -1481,7 +1481,7 @@ async def receive_database_import(m: Message):
         fd, temp_path = tempfile.mkstemp(prefix="db_import_", suffix=".db")
         os.close(fd)
         await bot.download(doc, destination=temp_path)
-        backup_path, imported = await asyncio.to_thread(merge_imported_database, temp_path)
+        backup_path, imported = merge_imported_database(temp_path)
         summary = "\n".join(f"{name}: +{count}" for name, count in imported.items())
         await status.edit_text(
             "Импорт завершён. Старые записи объединены с текущей базой.\n"
