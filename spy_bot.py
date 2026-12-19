@@ -777,7 +777,7 @@ def admin_user_picker_keyboard():
         uid = int(uid)
         if is_owner(uid) or db.execute("SELECT 1 FROM bot_admins WHERE user_id=?", (uid,)).fetchone():
             continue
-        label = (first_name or ("@" + username if username else str(uid))).strip()[:28]
+        label = ((first_name or "Пользователь") + " (@" + username + ")" if username else (first_name or "Пользователь") + " · " + str(uid)).strip()[:28]
         buttons.append(InlineKeyboardButton(text="➕ " + label, callback_data=f"admins:grant:{uid}"))
     keyboard = [buttons[i:i+2] for i in range(0, len(buttons), 2)]
     keyboard.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:admins")])
@@ -881,7 +881,7 @@ async def admins_callback(c: CallbackQuery):
             await c.answer("Пользователь не найден. Он должен сначала запустить бота.", show_alert=True)
             return
         db.execute(
-            "INSERT INTO bot_admins(user_id,username,permissions,added_by,added_at) VALUES(?,?,'[]',?,?) "
+            "INSERT INTO bot_admins(user_id,username,permissions,added_by,added_at) VALUES(?,?,'[\"panel\"]',?,?) "
             "ON CONFLICT(user_id) DO NOTHING",
             (uid, profile[0] or "", c.from_user.id, int(time.time()))
         )
