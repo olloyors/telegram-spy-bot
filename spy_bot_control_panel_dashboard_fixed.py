@@ -2318,9 +2318,56 @@ async def on_social_link(m: Message):
     await status.delete()
 
 
+async def search_music_candidates(query: str) -> list[dict]:
+    """Ищет варианты в YouTube и SoundCloud без скачивания на этапе поиска."""
+    loop = asyncio.get_running_loop()
+
+    def _search():
+        found = []
+        options = {
+            "quiet": True, "no_warnings": True, "skip_download": True,
+            "extract_flat": "in_playlist", "socket_timeout": 20,
+        }
+        with YoutubeDL(options) as ydl:
+            for prefix, source in (("ytsearch5:", "YouTube"), ("scsearch5:", "SoundCloud")):
+                try:
+                    data = ydl.extract_info(prefix + query, download=False)
+                    for item in (data or {}).get("entries") or []:
+                        if not item:
+                            continue
+                        url = item.get("webpage_url") or item.get("url")
+                        if url and not str(url).startswith(("http://", "https://")):
+                            url = ("https://www.youtube.com/watch?v=" + str(url)
+                                   if source == "YouTube" else "https://soundcloud.com/" + str(url))
+                        if url:
+                            found.append({
+                                "url": url, "source": source,
+                                "title": item.get("title") or query,
+                                "author": item.get("uploader") or item.get("channel") or "",
+                            })
+                except Exception as exc:
+                    logging.info("%s search unavailable: %s", source, clean_error(exc))
+        return found
+
+    return await loop.run_in_executor(None, _search)
+
+
+def music_search_links(query: str) -> str:
+    """Возвращает прямые страницы поиска в популярных музыкальных каталогах."""
+    from urllib.parse import quote_plus
+    q = quote_plus(query)
+    return (
+        "Не удалось безопасно получить аудиофайл автоматически. Вот поиск в каталогах:\\n"
+        f'YouTube: https://www.youtube.com/results?search_query={q}\\n'
+        f'SoundCloud: https://soundcloud.com/search/sounds?q={q}\\n'
+        f'Spotify: https://open.spotify.com/search/{q}\\n'
+        f'Яндекс Музыка: https://music.yandex.ru/search?text={q}'
+    )
+
+
 @dp.message(lambda m: m.text and not m.text.startswith("/") and not ANY_LINK_RE.search(m.text) and len(m.text.strip()) >= 2)
 async def on_music_search_text(m: Message):
-    """Любой обычный текст в личном чате трактуется как запрос музыки."""
+    """Ищет текстовый запрос в нескольких источниках; отправляет аудио, если загрузка доступна."""
     if m.chat.type != "private":
         return
     register_user(m.from_user)
@@ -2332,32 +2379,66 @@ async def on_music_search_text(m: Message):
     query = m.text.strip()
     if len(query) > 120:
         return await m.answer("Слишком длинный запрос. Напишите название песни или исполнителя короче.")
-    status = await m.answer("🔎 Ищу музыку…")
+
+    status = await m.answer("🔎 Ищу в YouTube, SoundCloud и музыкальных каталогах…")
     path = None
     try:
-        path, meta = await search_jamendo_track(query)
-        caption = f"🎵 {meta['title']} — {meta['author']}\nИсточник: Jamendo"
-        if meta.get("url"):
-            caption += f"\n{meta['url']}"
-        if meta.get("license"):
-            caption += f"\nЛицензия: {meta['license']}"
-        await m.answer_audio(
-            FSInputFile(path),
-            title=meta["title"][:64],
-            performer=meta["author"][:64],
-            caption=caption[:1024],
-        )
-        record_service("Music search", True)
-        if OWNER_ID is None or m.from_user.id != OWNER_ID:
-            record_user_download(m.from_user.id, service="Music search")
-        await status.delete()
-    except LookupError as e:
+        candidates = await search_music_candidates(query)
+
+        # Jamendo остаётся дополнительным каталогом независимой музыки,
+        # но не является обязательным источником и не блокирует остальные.
+        if os.environ.get("JAMENDO_CLIENT_ID", "").strip():
+            try:
+                path, meta = await search_jamendo_track(query)
+                caption = f"🎵 {meta['title']} — {meta['author']}\\nИсточник: Jamendo"
+                if meta.get("url"):
+                    caption += f"\\n{meta['url']}"
+                if meta.get("license"):
+                    caption += f"\\nЛицензия: {meta['license']}"
+                await m.answer_audio(FSInputFile(path), title=meta["title"][:64],
+                                     performer=meta["author"][:64], caption=caption[:1024])
+                record_service("Music search", True)
+                if OWNER_ID is None or m.from_user.id != OWNER_ID:
+                    record_user_download(m.from_user.id, service="Music search")
+                await status.delete()
+                return
+            except Exception as exc:
+                logging.info("Jamendo fallback skipped: %s", clean_error(exc))
+
+        last_error = None
+        for item in candidates[:6]:
+            try:
+                path, meta = await download_audio(item["url"])
+                title = meta.get("title") or item["title"]
+                author = meta.get("author") or item["author"]
+                await m.answer_audio(
+                    FSInputFile(path), title=title[:64] or None,
+                    performer=author[:64] or None,
+                    caption=f"🎵 {title}\\nИсточник: {item['source']}"[:1024],
+                )
+                record_service("Music search", True)
+                if OWNER_ID is None or m.from_user.id != OWNER_ID:
+                    record_user_download(m.from_user.id, service="Music search")
+                await status.delete()
+                return
+            except Exception as exc:
+                last_error = exc
+                if path:
+                    shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+                    path = None
+                logging.info("Audio candidate failed (%s): %s", item["source"], clean_error(exc))
+
         record_service("Music search", False)
-        await status.edit_text(str(e))
-    except Exception as e:
+        if last_error:
+            record_error("music_search", last_error)
+        message = music_search_links(query)
+        if last_error and "ffmpeg" in str(last_error).lower():
+            message = "На сервере пока не установлен FFmpeg, поэтому преобразование в MP3 недоступно.\\n\\n" + message
+        await status.edit_text(message, disable_web_page_preview=True)
+    except Exception as exc:
         record_service("Music search", False)
-        record_error("music_search", e)
-        await status.edit_text("Не удалось найти или отправить музыку. Проверьте настройку музыкального каталога и попробуйте ещё раз.")
+        record_error("music_search", exc)
+        await status.edit_text(music_search_links(query), disable_web_page_preview=True)
     finally:
         if path:
             shutil.rmtree(os.path.dirname(path), ignore_errors=True)
