@@ -1,0 +1,5 @@
+cookies.txt
+*.cookies.txt
+__pycache__/
+*.py[cod]
+.env
