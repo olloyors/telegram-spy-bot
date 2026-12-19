@@ -1433,18 +1433,33 @@ async def on_start(m: Message):
     await m.answer(t("choose_lang", lang), reply_markup=LANG_KEYBOARD)
 
 
-def panel_keyboard():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="👥 Пользователи", callback_data="panel:users"), InlineKeyboardButton(text="🔎 Поиск", callback_data="panel:search")],
-        [InlineKeyboardButton(text="📣 Рассылка", callback_data="panel:broadcast"), InlineKeyboardButton(text="💎 Подписки", callback_data="panel:subscriptions")],
-        [InlineKeyboardButton(text="🚫 Чёрный список", callback_data="panel:blacklist"), InlineKeyboardButton(text="🛡 Антиспам", callback_data="panel:spam")],
-        [InlineKeyboardButton(text="📊 Аналитика", callback_data="panel:analytics"), InlineKeyboardButton(text="🖥 Сервер и ошибки", callback_data="panel:server")],
-        [InlineKeyboardButton(text="🧾 Журнал действий", callback_data="panel:audit")],
-        [InlineKeyboardButton(text="👑 Управление администраторами", callback_data="panel:admins")],
-        [InlineKeyboardButton(text="🧩 Функции", callback_data="panel:features"), InlineKeyboardButton(text="💾 Хранилище", callback_data="panel:storage")],
-        [InlineKeyboardButton(text="⚙️ Настройки", callback_data="panel:settings"), InlineKeyboardButton(text="🌐 Язык", callback_data="panel:language")],
-        [InlineKeyboardButton(text="📤 Экспорт истории", callback_data="panel:export")],
-    ])
+def panel_keyboard(user_id: int):
+    # Владелец видит полную старую панель; администратор — только выданные ему разделы.
+    items = [
+        ("users", "👥 Пользователи", "users"),
+        ("search", "🔎 Поиск", "search"),
+        ("broadcast", "📣 Рассылка", "broadcast"),
+        ("subscriptions", "💎 Подписки", "subscriptions"),
+        ("blacklist", "🚫 Чёрный список", "blacklist"),
+        ("spam", "🛡 Антиспам", "antispam"),
+        ("analytics", "📊 Аналитика", "analytics"),
+        ("server", "🖥 Сервер и ошибки", "server"),
+        ("audit", "🧾 Журнал действий", "audit"),
+        ("features", "🧩 Функции", "features"),
+        ("storage", "💾 Хранилище", "storage"),
+        ("settings", "⚙️ Настройки", "settings"),
+        ("language", "🌐 Язык", "settings"),
+        ("export", "📤 Экспорт истории", "export"),
+    ]
+    visible = [
+        InlineKeyboardButton(text=label, callback_data=f"panel:{action}")
+        for action, label, permission in items
+        if has_admin_permission(user_id, permission)
+    ]
+    rows = [visible[i:i + 2] for i in range(0, len(visible), 2)]
+    if is_owner(user_id):
+        rows.insert(5, [InlineKeyboardButton(text="👑 Управление администраторами", callback_data="panel:admins")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def features_keyboard():
@@ -1470,7 +1485,7 @@ def features_keyboard():
 async def on_panel(m: Message):
     if not is_admin(m.from_user.id):
         return await m.answer("⛔ Доступ запрещён.")
-    await m.answer("🛠 Панель управления", reply_markup=panel_keyboard())
+    await m.answer("🛠 Панель управления", reply_markup=panel_keyboard(m.from_user.id))
 
 
 _pending_admin_add: set[int] = set()
@@ -1510,7 +1525,7 @@ async def panel_action(c: CallbackQuery):
         _pending_admin_add.add(c.from_user.id)
         await c.message.answer("Отправьте Telegram ID пользователя, которому нужно выдать права администратора:", reply_markup=ForceReply(selective=True))
     elif action == "home":
-        await c.message.edit_text("🛠 Панель управления", reply_markup=panel_keyboard())
+        await c.message.edit_text("🛠 Панель управления", reply_markup=panel_keyboard(c.from_user.id))
     elif action == "settings":
         await c.message.edit_text("⚙️ Настройки бота", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🌐 Выбрать язык", callback_data="panel:language")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
     elif action == "language":
