@@ -217,7 +217,6 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
                 format_candidates = [
                     f"bv*[height<={quality_height}]+ba/b[height<={quality_height}]/b",
                     "bv*+ba/b",
-                    "bv*+ba/b",
                     "b",
                 ]
             else:
