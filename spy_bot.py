@@ -1148,7 +1148,7 @@ VIDEO_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".avi")
 
 
 async def send_downloaded_file(target, path: str, caption: str | None):
-    """Отправляет видео как встроенное видео; при необходимости сжимает до лимита Telegram."""
+    """Smart-send: preserve compatible small originals; transcode only when required."""
     if isinstance(target, Message):
         send_video = target.answer_video
         send_photo = target.answer_photo
@@ -1161,21 +1161,50 @@ async def send_downloaded_file(target, path: str, caption: str | None):
 
     lower_path = path.lower()
     is_video = lower_path.endswith(VIDEO_EXTS)
-    # Telegram Bot API cloud upload limit is 50 MB. Leave headroom for multipart overhead.
-    max_upload_bytes = 45 * 1024 * 1024
-    needs_transcode = is_video and (
-        lower_path.endswith(".webm") or os.path.getsize(path) > max_upload_bytes
-    )
+    max_upload_bytes = 45 * 1024 * 1024  # headroom below Telegram Bot API's 50 MB limit
+    file_size = os.path.getsize(path) if os.path.isfile(path) else 0
+    needs_transcode = False
 
-    if needs_transcode:
-        mp4_path = os.path.splitext(path)[0] + "_telegram.mp4"
+    if is_video:
+        # Like the supplied client plugin: do not re-encode an already compatible original.
+        video_codec = audio_codec = None
         try:
             probe = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=codec_name", "-of", "default=noprint_wrappers=1:nokey=1", path],
+                check=True, capture_output=True, text=True, timeout=30,
+            )
+            video_codec = probe.stdout.strip().splitlines()[0].lower()
+            audio_probe = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "a:0",
+                 "-show_entries", "stream=codec_name", "-of", "default=noprint_wrappers=1:nokey=1", path],
+                check=True, capture_output=True, text=True, timeout=30,
+            )
+            audio_codec = audio_probe.stdout.strip().splitlines()[0].lower() if audio_probe.stdout.strip() else None
+        except (OSError, IndexError, subprocess.SubprocessError) as exc:
+            logging.warning("Could not inspect video codecs; will transcode: %s", clean_error(exc))
+
+        compatible_original = (
+            lower_path.endswith((".mp4", ".m4v"))
+            and video_codec == "h264"
+            and audio_codec in ("aac", None)
+            and 0 < file_size <= max_upload_bytes
+        )
+        needs_transcode = not compatible_original
+
+        if not needs_transcode:
+            logging.info("Sending original video without re-encoding (%s bytes)", file_size)
+            await send_video(FSInputFile(path), caption=caption)
+            return
+
+        mp4_path = os.path.splitext(path)[0] + "_telegram.mp4"
+        try:
+            duration_probe = subprocess.run(
                 ["ffprobe", "-v", "error", "-show_entries", "format=duration",
                  "-of", "default=noprint_wrappers=1:nokey=1", path],
                 check=True, capture_output=True, text=True, timeout=30,
             )
-            duration = max(float(probe.stdout.strip()), 1.0)
+            duration = max(float(duration_probe.stdout.strip()), 1.0)
             target_bytes = 44 * 1024 * 1024
             audio_kbps = 96
             total_kbps = (target_bytes * 8 / duration) / 1000
@@ -1201,8 +1230,12 @@ async def send_downloaded_file(target, path: str, caption: str | None):
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             logging.warning("Video compression failed: %s", clean_error(exc))
 
-    if is_video:
-        await send_video(FSInputFile(path), caption=caption)
+        # If compression did not produce an uploadable file, return a clear error
+        # rather than retrying the oversized original and producing Request Entity Too Large.
+        if not os.path.isfile(mp4_path) or os.path.getsize(mp4_path) > max_upload_bytes:
+            raise RuntimeError("Видео не удалось уменьшить до лимита Telegram (45 МБ).")
+
+        await send_video(FSInputFile(mp4_path), caption=caption)
         return
 
     try:
