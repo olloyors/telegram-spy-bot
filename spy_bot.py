@@ -273,9 +273,8 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
             # Только Instagram: сначала пробуем публичную загрузку без cookies,
             # затем повторяем с отдельным Instagram cookies-файлом.
             if is_instagram:
-                public_opts = dict(attempt_opts)
-                public_opts.pop("cookiefile", None)
-                cookie_attempts = [("Instagram without cookies", public_opts)]
+                # Instagram возвращаем к прежнему прямому вызову yt-dlp без cookies.
+                cookie_attempts = [("Instagram legacy direct download", dict(attempt_opts))]
             else:
                 cookie_attempts = [("existing cookie handling", _with_platform_cookies(attempt_opts, url))]
 
