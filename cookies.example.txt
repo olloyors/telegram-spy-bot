@@ -1,0 +1,3 @@
+# Netscape HTTP Cookie File
+# Copy this file to cookies.txt and replace it with your own exported cookies.
+# Never commit cookies.txt or share its contents.
