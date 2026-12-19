@@ -1489,16 +1489,26 @@ def features_keyboard():
 
 @dp.message(Command("panel"))
 async def on_panel(m: Message):
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "panel"):
         return await m.answer("⛔ Доступ запрещён.")
     await m.answer("🛠 Панель управления", reply_markup=panel_keyboard())
 
 
 @dp.callback_query(F.data.startswith("panel:"))
 async def panel_action(c: CallbackQuery):
-    if not is_owner(c.from_user.id):
-        return await c.answer("Доступ запрещён", show_alert=True)
     action = c.data.split(":",1)[1]
+    panel_permissions = {
+        "home": "panel", "settings": "settings", "language": "settings",
+        "features": "features", "storage": "storage", "users": "users",
+        "search": "search", "broadcast": "broadcast", "subscriptions": "subscriptions",
+        "blacklist": "blacklist", "banhelp": "blacklist", "spam": "spam",
+        "analytics": "analytics", "server": "server", "audit": "audit",
+        "export": "export",
+    }
+    if action not in panel_permissions:
+        return await c.answer("Раздел недоступен.", show_alert=True)
+    if not has_permission(c.from_user.id, panel_permissions[action]):
+        return await c.answer("Недостаточно прав для этого раздела.", show_alert=True)
     lang = get_lang(c.message.chat.id)
     if action == "home":
         await c.message.edit_text("🛠 Панель управления", reply_markup=panel_keyboard())
@@ -1603,7 +1613,7 @@ async def panel_action(c: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("blacklist:unban:"))
 async def panel_blacklist_unban(c: CallbackQuery):
-    if not is_owner(c.from_user.id): return await c.answer("Доступ запрещён",show_alert=True)
+    if not has_permission(c.from_user.id, "blacklist"): return await c.answer("Доступ запрещён",show_alert=True)
     try: uid=int(c.data.rsplit(":",1)[1])
     except ValueError: return await c.answer("Неверный ID",show_alert=True)
     user_limit_row(uid)
@@ -1622,7 +1632,7 @@ async def panel_blacklist_unban(c: CallbackQuery):
 
 @dp.callback_query(F.data == "spam:toggle")
 async def panel_spam_toggle(c: CallbackQuery):
-    if not is_owner(c.from_user.id): return await c.answer("Доступ запрещён",show_alert=True)
+    if not has_permission(c.from_user.id, "spam"): return await c.answer("Доступ запрещён",show_alert=True)
     set_setting("spam_protection",not setting("spam_protection",True))
     enabled=setting("spam_protection",True)
     audit("spam_protection",None,"enabled" if enabled else "disabled")
@@ -1631,7 +1641,7 @@ async def panel_spam_toggle(c: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("toggle:"))
 async def toggle_feature(c: CallbackQuery):
-    if not is_owner(c.from_user.id):
+    if not has_permission(c.from_user.id, "features"):
         return await c.answer("Доступ запрещён", show_alert=True)
     key = c.data.split(":",1)[1]
     if key not in {"media","platform_youtube","platform_instagram","platform_tiktok","platform_pinterest","platform_threads","platform_twitter","platform_vk","mp3","monitor","alerts"}:
@@ -1643,7 +1653,7 @@ async def toggle_feature(c: CallbackQuery):
 
 @dp.callback_query(F.data == "storage:cleanup")
 async def storage_cleanup(c: CallbackQuery):
-    if not is_owner(c.from_user.id):
+    if not has_permission(c.from_user.id, "storage"):
         return await c.answer("Доступ запрещён", show_alert=True)
     cutoff = int(time.time()) - 180*86400
     # Сначала очищаем старые события; историю сообщений без даты не удаляем автоматически.
@@ -1747,7 +1757,7 @@ def format_bytes(value: int) -> str:
 @dp.message(Command("server"))
 async def on_server(m: Message):
     lang = get_lang(m.chat.id)
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "server"):
         await m.answer(t("not_owner", lang))
         return
     try:
@@ -1870,7 +1880,7 @@ async def receive_database_import(m: Message):
 @dp.message(Command("contacts"))
 async def on_contacts(m: Message):
     lang = get_lang(m.chat.id)
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "history"):
         await m.answer(t("not_owner", lang))
         return
     rows = db.execute(
@@ -1888,7 +1898,7 @@ async def on_contacts(m: Message):
 @dp.message(Command("history"))
 async def on_history(m: Message):
     lang = get_lang(m.chat.id)
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "history"):
         await m.answer(t("not_owner", lang))
         return
     parts = m.text.split(maxsplit=1)
@@ -1930,7 +1940,7 @@ async def on_history(m: Message):
 @dp.message(Command("search"))
 async def on_search(m: Message):
     lang = get_lang(m.chat.id)
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "search"):
         await m.answer(t("not_owner", lang))
         return
     parts = m.text.split(maxsplit=1)
@@ -1967,7 +1977,7 @@ async def on_search(m: Message):
 @dp.message(Command("stats"))
 async def on_stats(m: Message):
     lang = get_lang(m.chat.id)
-    if not is_owner(m.from_user.id):
+    if not has_permission(m.from_user.id, "analytics"):
         await m.answer(t("not_owner", lang))
         return
 
