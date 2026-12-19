@@ -63,7 +63,33 @@ from aiogram.types import (
 )
 from yt_dlp import YoutubeDL
 
-ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+ANSI_RE = re.compile(r"\\x1b\\[[0-9;]*m")
+
+
+# Локальная проверка тестового файла cookies.
+# Файл не публикуется в GitHub и не передаётся yt-dlp.
+COOKIE_TEST_FILE = "m.youtube.com_cookies.txt"
+
+
+def check_local_cookie_file(path: str = COOKIE_TEST_FILE) -> tuple[bool, int]:
+    """Проверяет только наличие и структуру Netscape-файла; значения не выводит."""
+    if not os.path.isfile(path):
+        return False, 0
+
+    valid_rows = 0
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as cookie_file:
+            for raw_line in cookie_file:
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                # В Netscape cookie file запись содержит семь полей.
+                if len(line.split("\\t")) == 7:
+                    valid_rows += 1
+    except OSError:
+        return False, 0
+
+    return True, valid_rows
 
 
 def clean_error(e: Exception) -> str:
