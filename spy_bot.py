@@ -1036,37 +1036,37 @@ TEXTS = {
             "• Для подключения к перепискам нажмите «🔌 Подключить», выберите «Автоматизация чатов» и укажите: @{username}"
         ),
         "uz": (
-            "Xush kelibsiz! 👋\\n"
-            "🤖 Yozishmalar, media yuklab olish va musiqa uchun yordamchingiz.\\n\\n"
-            "🕵️‍♂️ Yozishmalar nazorati\\n"
-            "• Suhbatdoshingiz xabarni tahrirlasa yoki o‘chirsa, sizga xabar beradi.\\n"
-            "• O‘chirilgan xabarlarning matni va mediasini saqlab, sizga yuboradi.\\n\\n"
-            "📥 Havola orqali media yuklab olish\\n"
-            "Havolani yuboring — bot Instagram, TikTok, YouTube, Pinterest, Threads, X (Twitter) yoki VK dan foto va videolarni yuklab olishga harakat qiladi.\\n"
-            "• Instagram postlari va to‘plamlari qo‘llab-quvvatlanadi.\\n"
-            "• YouTube uchun 720p gacha mavjud sifatni tanlash yoki faqat audioni yuklab olish mumkin.\\n\\n"
-            "🎵 Musiqa\\n"
-            "• Qo‘shiq yoki ijrochi nomini yuboring — tanlash uchun natijalar olasiz.\\n\\n"
-            "💡 Qanday foydalanish kerak\\n"
-            "• Media yuklab olish uchun botga havolani yuboring.\\n"
-            "• Musiqa qidirish uchun trek nomini yozing.\\n"
+            "Xush kelibsiz! 👋\n"
+            "🤖 Yozishmalar, media yuklab olish va musiqa uchun yordamchingiz.\n\n"
+            "🕵️‍♂️ Yozishmalar nazorati\n"
+            "• Suhbatdoshingiz xabarni tahrirlasa yoki o‘chirsa, sizga xabar beradi.\n"
+            "• O‘chirilgan xabarlarning matni va mediasini saqlab, sizga yuboradi.\n\n"
+            "📥 Havola orqali media yuklab olish\n"
+            "Havolani yuboring — bot Instagram, TikTok, YouTube, Pinterest, Threads, X (Twitter) yoki VK dan foto va videolarni yuklab olishga harakat qiladi.\n"
+            "• Instagram postlari va to‘plamlari qo‘llab-quvvatlanadi.\n"
+            "• YouTube uchun 720p gacha mavjud sifatni tanlash yoki faqat audioni yuklab olish mumkin.\n\n"
+            "🎵 Musiqa\n"
+            "• Qo‘shiq yoki ijrochi nomini yuboring — tanlash uchun natijalar olasiz.\n\n"
+            "💡 Qanday foydalanish kerak\n"
+            "• Media yuklab olish uchun botga havolani yuboring.\n"
+            "• Musiqa qidirish uchun trek nomini yozing.\n"
             "• Yozishmalarga ulanish uchun «🔌 Ulash» tugmasini bosing, «Chatlarni avtomatlashtirish»ni tanlang va quyidagini kiriting: @{username}"
         ),
         "en": (
-            "Welcome! 👋\\n"
-            "🤖 Your assistant for chats, media downloads and music.\\n\\n"
-            "🕵️‍♂️ Chat monitoring\\n"
-            "• Notifies you when someone edits or deletes a message.\\n"
-            "• Saves the text and media of deleted messages and sends them to you.\\n\\n"
-            "📥 Media downloads by link\\n"
-            "Send a link and the bot will try to download photos and videos from Instagram, TikTok, YouTube, Pinterest, Threads, X (Twitter) or VK.\\n"
-            "• Instagram posts and collections are supported.\\n"
-            "• For YouTube, you can choose an available quality up to 720p or download audio only.\\n\\n"
-            "🎵 Music\\n"
-            "• Send a song title or artist name to get results to choose from.\\n\\n"
-            "💡 How to use\\n"
-            "• To download media, simply send the bot a link.\\n"
-            "• To search for music, type the track name.\\n"
+            "Welcome! 👋\n"
+            "🤖 Your assistant for chats, media downloads and music.\n\n"
+            "🕵️‍♂️ Chat monitoring\n"
+            "• Notifies you when someone edits or deletes a message.\n"
+            "• Saves the text and media of deleted messages and sends them to you.\n\n"
+            "📥 Media downloads by link\n"
+            "Send a link and the bot will try to download photos and videos from Instagram, TikTok, YouTube, Pinterest, Threads, X (Twitter) or VK.\n"
+            "• Instagram posts and collections are supported.\n"
+            "• For YouTube, you can choose an available quality up to 720p or download audio only.\n\n"
+            "🎵 Music\n"
+            "• Send a song title or artist name to get results to choose from.\n\n"
+            "💡 How to use\n"
+            "• To download media, simply send the bot a link.\n"
+            "• To search for music, type the track name.\n"
             "• To connect chats, tap «🔌 Connect», choose «Chatbots» and enter: @{username}"
         ),
     },
@@ -2801,10 +2801,10 @@ def music_search_links(query: str) -> str:
     from urllib.parse import quote_plus
     q = quote_plus(query)
     return (
-        "Не удалось безопасно получить аудиофайл автоматически. Вот поиск в каталогах:\\n"
-        f'YouTube: https://www.youtube.com/results?search_query={q}\\n'
-        f'SoundCloud: https://soundcloud.com/search/sounds?q={q}\\n'
-        f'Spotify: https://open.spotify.com/search/{q}\\n'
+        "Не удалось безопасно получить аудиофайл автоматически. Вот поиск в каталогах:\n"
+        f'YouTube: https://www.youtube.com/results?search_query={q}\n'
+        f'SoundCloud: https://soundcloud.com/search/sounds?q={q}\n'
+        f'Spotify: https://open.spotify.com/search/{q}\n'
         f'Яндекс Музыка: https://music.yandex.ru/search?text={q}'
     )
 
