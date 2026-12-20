@@ -2486,35 +2486,37 @@ MEDIA_LOAD_TEST_LOCK = asyncio.Lock()
 
 @dp.message(Command("medialoadtest"))
 async def run_owner_media_download_test(m: Message):
-    """Проверяет реальное скачивание одного публичного YouTube-видео без отправки файла."""
+    """Проверяет скачивание предоставленных YouTube и Instagram ссылок без отправки файлов."""
     if not m.from_user or not is_owner(m.from_user.id):
         return await m.answer("⛔ Тест скачивания доступен только владельцу.")
     if m.chat.type != "private":
         return await m.answer("Открой личный чат с ботом и запусти /medialoadtest там.")
     if MEDIA_LOAD_TEST_LOCK.locked():
         return await m.answer("⏳ Тест скачивания уже выполняется.")
-    test_url = "https://youtu.be/qTwWtim9RiM"
+    test_urls = [
+        ("YouTube", "https://youtu.be/qTwWtim9RiM"),
+        ("Instagram Reel", "https://www.instagram.com/reel/DhIRsJ5oFZb/?gwpx=MXRtNWN3NTZxb21iaA=="),
+    ]
     async with MEDIA_LOAD_TEST_LOCK:
         status = await m.answer(
             "🧪 <b>Тест скачивания медиа</b>\n"
-            "Источник: предоставленная YouTube-ссылка.\n"
-            "Проверяю сначала 1, затем 3 одновременных скачивания. "
+            "Проверяю 2 источника: YouTube и Instagram Reel.\n"
+            "Для каждого этапы: 1 и 3 одновременных скачивания. "
             "Файлы не отправляются в чат и удаляются после замера.",
             parse_mode="HTML",
         )
-        results = []
-        async def one_download():
+        all_results = []
+        async def one_download(url):
             started = time.perf_counter()
             files = []
             try:
-                files, meta = await download_media(test_url)
+                files, meta = await download_media(url)
                 size = sum(os.path.getsize(path) for path in files if os.path.isfile(path))
                 return {
                     "ok": True,
                     "seconds": time.perf_counter() - started,
                     "bytes": size,
                     "files": len(files),
-                    "title": meta.get("author") or "источник доступен",
                 }
             except Exception as exc:
                 return {
@@ -2527,34 +2529,37 @@ async def run_owner_media_download_test(m: Message):
                     shutil.rmtree(os.path.dirname(path), ignore_errors=True)
 
         try:
-            for concurrency in (1, 3):
-                await status.edit_text(
-                    "🧪 <b>Тест скачивания медиа</b>\n"
-                    f"Выполняю этап: <b>{concurrency}</b> одновременных загрузок…",
-                    parse_mode="HTML",
-                )
-                started = time.perf_counter()
-                batch = await asyncio.gather(
-                    *(one_download() for _ in range(concurrency))
-                )
-                elapsed = time.perf_counter() - started
-                success = sum(1 for item in batch if item["ok"])
-                total_bytes = sum(item.get("bytes", 0) for item in batch)
-                results.append((concurrency, success, len(batch), elapsed, total_bytes, batch))
-                if success != len(batch):
-                    break
+            for label, url in test_urls:
+                for concurrency in (1, 3):
+                    await status.edit_text(
+                        "🧪 <b>Тест скачивания медиа</b>\n"
+                        f"Источник: <b>{html.escape(label)}</b>\n"
+                        f"Этап: <b>{concurrency}</b> одновременных загрузок…",
+                        parse_mode="HTML",
+                    )
+                    started = time.perf_counter()
+                    batch = await asyncio.gather(
+                        *(one_download(url) for _ in range(concurrency))
+                    )
+                    elapsed = time.perf_counter() - started
+                    success = sum(1 for item in batch if item["ok"])
+                    total_bytes = sum(item.get("bytes", 0) for item in batch)
+                    all_results.append((label, concurrency, success, len(batch), elapsed, total_bytes, batch))
+                    if success != len(batch):
+                        break
             lines = ["🧪 <b>Результат теста скачивания</b>"]
-            for concurrency, success, total, elapsed, total_bytes, batch in results:
+            for label, concurrency, success, total, elapsed, total_bytes, batch in all_results:
                 lines.append(
-                    f"\n<b>{concurrency} параллельно:</b> {success}/{total} успешно, "
-                    f"{elapsed:.2f} с, {total_bytes / (1024 * 1024):.1f} МБ суммарно"
+                    f"\n<b>{html.escape(label)} — {concurrency} параллельно:</b> "
+                    f"{success}/{total} успешно, {elapsed:.2f} с, "
+                    f"{total_bytes / (1024 * 1024):.1f} МБ суммарно"
                 )
                 for item in batch:
                     if not item["ok"]:
                         lines.append("Ошибка: " + html.escape(item["error"]))
             lines.append(
-                "\nФайлы после каждого этапа удалены. Это проверка скачивания; "
-                "отправка видео через Telegram отдельно не тестировалась."
+                "\nФайлы после каждого этапа удалены. Проверялось скачивание; "
+                "отправка файлов через Telegram отдельно не тестировалась."
             )
             await status.edit_text("\n".join(lines), parse_mode="HTML")
         except Exception as exc:
