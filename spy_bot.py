@@ -2478,6 +2478,51 @@ async def run_owner_telegram_send_test(m: Message):
         await m.answer(report, parse_mode="HTML")
 
 
+TG_MESSAGE_TEST_LOCK = asyncio.Lock()
+
+
+@dp.message(Command("tgloadtest"))
+async def run_owner_telegram_message_test(m: Message):
+    """Отправляет ровно 10 тестовых сообщений только в чат владельца, вызвавшего команду."""
+    if not is_owner(m.from_user.id):
+        return await m.answer("⛔ Тест отправки доступен только владельцу.")
+    if m.chat.type not in ("private", "group", "supergroup"):
+        return await m.answer("⛔ Запустите тест в личном чате с ботом или в своей тестовой группе.")
+    if TG_MESSAGE_TEST_LOCK.locked():
+        return await m.answer("⏳ Тест отправки уже выполняется.")
+    async with TG_MESSAGE_TEST_LOCK:
+        status = await m.answer(
+            "🧪 Начинаю тест Telegram API: 10 сообщений будут отправлены только в этот чат. "
+            "Другие пользователи не затрагиваются."
+        )
+        sent = 0
+        errors = []
+        started = time.perf_counter()
+        for index in range(1, 11):
+            try:
+                await bot.send_message(
+                    m.chat.id,
+                    f"🧪 ТЕСТОВОЕ СООБЩЕНИЕ {index}/10\\nПроверка отправки Telegram API."
+                )
+                sent += 1
+            except Exception as exc:
+                errors.append(f"{index}: {clean_error(exc)}")
+                logging.exception("Telegram message load test failed at message %s", index)
+            if index < 10:
+                await asyncio.sleep(0.7)
+        elapsed = time.perf_counter() - started
+        report = (
+            "✅ <b>Тест Telegram API завершён</b>\\n"
+            f"Успешно отправлено: <b>{sent}/10</b>\\n"
+            f"Ошибок: <b>{len(errors)}</b>\\n"
+            f"Время: <b>{elapsed:.2f} с</b>\\n"
+            "Получатель: только чат, из которого запущена команда."
+        )
+        if errors:
+            report += "\\n\\nОшибки:\\n" + html.escape("\\n".join(errors[:5]))
+        await status.edit_text(report, parse_mode="HTML")
+
+
 @dp.message(Command("featurestats"))
 async def feature_user_stats(m: Message):
     if not is_admin(m.from_user.id):
