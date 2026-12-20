@@ -3423,10 +3423,7 @@ async def on_music_search_text(m: Message):
     try:
         items = await search_music_candidates(query, 0)
         if not items or not music_query_matches_results(query, items):
-            await status.edit_text(
-                "Не удалось распознать название песни или исполнителя. "
-                "Проверьте текст и попробуйте ещё раз."
-            )
+            await status.edit_text("Музыки нет.")
             return
         record_feature_usage("music_search", m.from_user.id)
         PENDING_MUSIC_SEARCHES[m.chat.id] = {
@@ -3440,9 +3437,7 @@ async def on_music_search_text(m: Message):
         )
     except Exception as exc:
         record_error("music_search", exc)
-        await status.edit_text(
-            "Поиск музыки сейчас недоступен. Попробуйте отправить название позже."
-        )
+        await status.edit_text("Музыки нет.")
 
 
 @dp.callback_query(F.data.startswith("music:"))
@@ -3473,7 +3468,7 @@ async def music_search_callback(c: CallbackQuery):
         try:
             items = await search_music_candidates(state["query"], page)
             if not items:
-                return await c.answer("Больше результатов нет.", show_alert=True)
+                return await c.answer("Музыки нет.", show_alert=True)
             state.update({"page": page, "items": items})
             await c.message.edit_text(
                 music_results_text(state["query"], items, page),
@@ -3531,12 +3526,6 @@ async def music_search_callback(c: CallbackQuery):
             for attempt, candidate in enumerate(candidates, start=1):
                 item = candidate
                 try:
-                    if attempt > 1:
-                        await c.message.edit_text(
-                            "⚠️ Первый источник не отдал аудио. Пробую альтернативу "
-                            f"({html.escape(candidate.get('source') or 'другой источник')})…",
-                            parse_mode="HTML",
-                        )
                     try:
                         path, meta = await download_audio(candidate["url"])
                     except Exception as convert_error:
@@ -3564,7 +3553,7 @@ async def music_search_callback(c: CallbackQuery):
             await c.message.answer_audio(
                 FSInputFile(path), title=title[:64] or None,
                 performer=author[:64] or None,
-                caption=f"🎵 {html.escape(title)}\nИсточник: {item.get('source', 'альтернативный поиск')}"[:1024],
+                caption=f"🎵 {html.escape(title)}"[:1024],
             )
             record_service("Music search", True)
             record_feature_usage("music_search_download", c.from_user.id)
@@ -3575,12 +3564,7 @@ async def music_search_callback(c: CallbackQuery):
         except Exception as exc:
             record_service("Music search", False)
             record_error("music_search_download", exc)
-            await c.message.edit_text(
-                "Не удалось получить аудиофайл ни из выбранного результата, ни из альтернативных источников. "
-                "Откройте ссылку или выберите другой результат:\n"
-                + html.escape(item.get("url") or selected_item.get("url", "")),
-                disable_web_page_preview=True,
-            )
+            await c.message.edit_text("Музыки нет.")
         finally:
             if path:
                 shutil.rmtree(os.path.dirname(path), ignore_errors=True)
