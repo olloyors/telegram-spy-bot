@@ -510,6 +510,10 @@ db.execute("""CREATE TABLE IF NOT EXISTS admin_audit (
 db.execute("""CREATE TABLE IF NOT EXISTS bot_admins (
     user_id INTEGER PRIMARY KEY, added_by INTEGER NOT NULL, created_at INTEGER NOT NULL
 )""")
+_admin_columns = {row[1] for row in db.execute("PRAGMA table_info(bot_admins)").fetchall()}
+if "created_at" not in _admin_columns:
+    db.execute("ALTER TABLE bot_admins ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0")
+    db.commit()
 db.execute("""CREATE TABLE IF NOT EXISTS admin_permissions (
     user_id INTEGER NOT NULL, permission TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (user_id, permission)
@@ -721,6 +725,16 @@ def record_feature_usage(feature: str, user_id: int):
         (int(user_id), feature, now),
     )
     db.commit()
+
+async def safe_panel_edit(message: Message, *args, **kwargs):
+    """Ignore only Telegram's harmless 'message is not modified' response."""
+    try:
+        return await message.edit_text(*args, **kwargs)
+    except TelegramBadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            return None
+        raise
+
 
 def record_error(source: str, error: Exception | str):
     db.execute(
@@ -1575,30 +1589,30 @@ async def panel_action(c: CallbackQuery):
         buttons += [[InlineKeyboardButton(text="➕ Выдать права администратора", callback_data="panel:admin_add")],
                     [InlineKeyboardButton(text="🔄 Обновить", callback_data="panel:admins")],
                     [InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]
-        await c.message.edit_text("\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+        await safe_panel_edit(c.message, "\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
     elif action == "admin_add":
         _pending_admin_add.add(c.from_user.id)
         await c.message.answer("Отправьте Telegram ID пользователя, которому нужно выдать права администратора:", reply_markup=ForceReply(selective=True))
     elif action == "home":
-        await c.message.edit_text(panel_home_text(c.from_user.id), parse_mode="HTML", reply_markup=panel_keyboard(c.from_user.id))
+        await safe_panel_edit(c.message, panel_home_text(c.from_user.id), parse_mode="HTML", reply_markup=panel_keyboard(c.from_user.id))
     elif action == "youtube_quality":
         cap = int(setting_value("youtube_quality_cap", "0"))
         options = [(0, "Автоматически — максимум доступного"), (360, "360p"), (480, "480p"), (720, "720p"), (1080, "1080p"), (1440, "1440p"), (2160, "2160p")]
         buttons = [[InlineKeyboardButton(text=("🟢 " if cap == value else "") + label, callback_data=f"ytq:set:{value}")] for value, label in options]
         buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")])
-        await c.message.edit_text("🎞 Глобальное качество YouTube\n\nВыбранный предел действует для ВСЕХ пользователей. Администратор меняет общую настройку бота.", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+        await safe_panel_edit(c.message, "🎞 Глобальное качество YouTube\n\nВыбранный предел действует для ВСЕХ пользователей. Администратор меняет общую настройку бота.", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
     elif action == "settings":
-        await c.message.edit_text("⚙️ Настройки бота", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🌐 Выбрать язык", callback_data="panel:language")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
+        await safe_panel_edit(c.message, "⚙️ Настройки бота", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🌐 Выбрать язык", callback_data="panel:language")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
     elif action == "language":
-        await c.message.edit_text("🌐 Выберите язык:", reply_markup=LANG_KEYBOARD)
+        await safe_panel_edit(c.message, "🌐 Выберите язык:", reply_markup=LANG_KEYBOARD)
     elif action == "features":
-        await c.message.edit_text("🧩 Управление функциями (нажми для переключения):", reply_markup=features_keyboard())
+        await safe_panel_edit(c.message, "🧩 Управление функциями (нажми для переключения):", reply_markup=features_keyboard())
     elif action == "storage":
         # Use the same absolute path as SQLite; include uncheckpointed WAL data.
         size = sum(os.path.getsize(path) for path in (DB_PATH, DB_PATH + "-wal") if os.path.isfile(path))
         count = db.execute("SELECT COUNT(*) FROM msgs").fetchone()[0]
         events = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-        await c.message.edit_text(f"💾 Хранилище\nБаза данных: {size/1024/1024:.2f} МБ\nСообщений: {count}\nСобытий: {events}", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🧹 Очистить историю старше 180 дней", callback_data="storage:cleanup")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
+        await safe_panel_edit(c.message, f"💾 Хранилище\nБаза данных: {size/1024/1024:.2f} МБ\nСообщений: {count}\nСобытий: {events}", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🧹 Очистить историю старше 180 дней", callback_data="storage:cleanup")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
     elif action == "users":
         rows = db.execute(
             """SELECT p.user_id, p.first_name, p.username,
@@ -1641,7 +1655,7 @@ async def panel_action(c: CallbackQuery):
             "<code>/ban ID</code> — блокировка\n"
             "<code>/unban ID</code> — разблокировка"
         )
-        await c.message.edit_text(help_text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(
+        await safe_panel_edit(c.message, help_text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(
             inline_keyboard=[
                 [InlineKeyboardButton(text="🔎 Поиск", callback_data="panel:search"), InlineKeyboardButton(text="🚫 Чёрный список", callback_data="panel:blacklist")],
                 [InlineKeyboardButton(text="💎 Подписки", callback_data="panel:subscriptions")],
@@ -1649,11 +1663,11 @@ async def panel_action(c: CallbackQuery):
             ]
         ))
     elif action == "search":
-        await c.message.edit_text("🔎 Поиск пользователя\n\n<code>/searchuser имя</code>\n<code>/searchuser @username</code>\n<code>/searchuser 123456789</code>\n\nКарточка: <code>/user ID</code>", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="👥 Пользователи", callback_data="panel:users")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
+        await safe_panel_edit(c.message, "🔎 Поиск пользователя\n\n<code>/searchuser имя</code>\n<code>/searchuser @username</code>\n<code>/searchuser 123456789</code>\n\nКарточка: <code>/user ID</code>", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="👥 Пользователи", callback_data="panel:users")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
     elif action == "broadcast":
-        await c.message.edit_text("📣 Рассылка всем зарегистрированным пользователям\n\nОтправь отдельным сообщением:\n<code>/broadcast Текст сообщения</code>\n\nПолучатели — только пользователи, которые нажали /start. Business-контакты исключены.", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
+        await safe_panel_edit(c.message, "📣 Рассылка всем зарегистрированным пользователям\n\nОтправь отдельным сообщением:\n<code>/broadcast Текст сообщения</code>\n\nПолучатели — только пользователи, которые нажали /start. Business-контакты исключены.", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
     elif action == "subscriptions":
-        await c.message.edit_text("💎 Управление подписками\n\n<code>/plan ID free 30</code> — Free на 30 дней\n<code>/plan ID premium 30</code> — Premium на 30 дней\n<code>/plan ID vip 30</code> — VIP на 30 дней\n<code>/unlimited ID</code> — безлимит без срока\n<code>/user ID</code> — карточка и срок действия.\nЕсли дни не указаны, тариф назначается без срока.", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔎 Поиск", callback_data="panel:search")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
+        await safe_panel_edit(c.message, "💎 Управление подписками\n\n<code>/plan ID free 30</code> — Free на 30 дней\n<code>/plan ID premium 30</code> — Premium на 30 дней\n<code>/plan ID vip 30</code> — VIP на 30 дней\n<code>/unlimited ID</code> — безлимит без срока\n<code>/user ID</code> — карточка и срок действия.\nЕсли дни не указаны, тариф назначается без срока.", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔎 Поиск", callback_data="panel:search")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
     elif action == "blacklist":
         blocked = db.execute("SELECT l.user_id,COALESCE(p.first_name,''),COALESCE(p.username,'') FROM user_limits l LEFT JOIN user_profiles p ON p.user_id=l.user_id WHERE l.blocked=1 ORDER BY l.user_id LIMIT 30").fetchall()
         lines=["🚫 Чёрный список",""]
@@ -1664,12 +1678,12 @@ async def panel_action(c: CallbackQuery):
             buttons.append([InlineKeyboardButton(text=f"Разблокировать {uid}",callback_data=f"blacklist:unban:{uid}")])
         if not blocked: lines.append("Заблокированных пользователей нет.")
         buttons += [[InlineKeyboardButton(text="➕ Заблокировать: /ban ID",callback_data="panel:banhelp")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]
-        await c.message.edit_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+        await safe_panel_edit(c.message, "\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
     elif action == "banhelp":
-        await c.message.edit_text("🚫 Блокировка: <code>/ban USER_ID</code>\nРазблокировка: <code>/unban USER_ID</code>",parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🚫 Чёрный список",callback_data="panel:blacklist")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
+        await safe_panel_edit(c.message, "🚫 Блокировка: <code>/ban USER_ID</code>\nРазблокировка: <code>/unban USER_ID</code>",parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🚫 Чёрный список",callback_data="panel:blacklist")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
     elif action == "spam":
         enabled=setting("spam_protection",True)
-        await c.message.edit_text("🛡 Защита от спама\n\nСтатус: "+('Включена' if enabled else 'Выключена')+"\nЛимит: 8 сообщений за 10 секунд.",parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Выключить" if enabled else "Включить",callback_data="spam:toggle")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
+        await safe_panel_edit(c.message, "🛡 Защита от спама\n\nСтатус: "+('Включена' if enabled else 'Выключена')+"\nЛимит: 8 сообщений за 10 секунд.",parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Выключить" if enabled else "Включить",callback_data="spam:toggle")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
     elif action == "analytics":
         total=db.execute("SELECT COUNT(*) FROM user_profiles WHERE started=1").fetchone()[0]
         active=db.execute("SELECT COUNT(*) FROM user_profiles WHERE started=1 AND last_active_at>=?",(int(time.time())-86400,)).fetchone()[0]
@@ -1701,13 +1715,13 @@ async def panel_action(c: CallbackQuery):
         ] or ["Пока нет пользовательской статистики."]
         lines += ["","Популярные сервисы:"]
         lines += [f"• {html.escape(a)} — {b} запросов, успешно {c}, ошибок {d}" for a,b,c,d in services] or ["Статистика сервисов пока пуста."]
-        await c.message.edit_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🖥 Ошибки",callback_data="panel:server")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
+        await safe_panel_edit(c.message, "\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🖥 Ошибки",callback_data="panel:server")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
     elif action == "server":
         count=db.execute("SELECT COUNT(*) FROM bot_errors").fetchone()[0]
         recent=db.execute("SELECT source,details,ts FROM bot_errors ORDER BY id DESC LIMIT 5").fetchall()
         lines=["🖥 Сервер и ошибки","",f"Ошибок в журнале: {count}","Полная статистика CPU/RAM/диска: <code>/server</code>","Все ошибки: <code>/errors</code>",""]
         lines += [f"• {fmt_date(ts)} [{html.escape(source or '')}] {html.escape((details or '')[:160])}" for source,details,ts in recent] or ["Ошибок пока нет."]
-        await c.message.edit_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Обновить",callback_data="panel:server")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
+        await safe_panel_edit(c.message, "\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Обновить",callback_data="panel:server")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
     elif action == "audit":
         rows=db.execute("SELECT admin_id,action,target_id,details,ts FROM admin_audit ORDER BY id DESC LIMIT 15").fetchall()
         lines=["🧾 <b>Журнал действий администратора</b>","<i>Имена и @username вместо непонятных ID</i>",""]
@@ -1729,7 +1743,7 @@ async def panel_action(c: CallbackQuery):
             lines.append("")
         if not rows:
             lines.append("Записей пока нет.")
-        await c.message.edit_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Обновить",callback_data="panel:audit")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
+        await safe_panel_edit(c.message, "\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Обновить",callback_data="panel:audit")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
     elif action == "export":
         rows = db.execute("SELECT conn_id,chat_id,msg_id,sender,text,mtype,file_id FROM msgs WHERE conn_id IN (SELECT conn_id FROM owners WHERE owner_id=?) ORDER BY chat_id,msg_id", (c.from_user.id,)).fetchall()
         buf = io.StringIO(); writer = csv.writer(buf); writer.writerow(["connection_id","chat_id","message_id","sender","text","media_type","telegram_file_id"]); writer.writerows(rows)
