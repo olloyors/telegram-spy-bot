@@ -665,6 +665,25 @@ class SpamProtectionMiddleware(BaseMiddleware):
 
 dp.message.middleware(SpamProtectionMiddleware())
 
+def audit_user_label(user_id: int | None) -> str:
+    """Возвращает @username, имя и Telegram ID для журнала."""
+    if not user_id:
+        return "—"
+    row = db.execute(
+        """SELECT username, first_name FROM user_profiles WHERE user_id=?
+           UNION ALL
+           SELECT username, first_name FROM business_contacts WHERE user_id=?
+           LIMIT 1""",
+        (int(user_id), int(user_id)),
+    ).fetchone()
+    username, first_name = row if row else ("", "")
+    if username:
+        return f"@{html.escape(username)} (<code>{int(user_id)}</code>)"
+    if first_name:
+        return f"{html.escape(first_name)} (<code>{int(user_id)}</code>)"
+    return f"<code>{int(user_id)}</code>"
+
+
 def audit(action: str, target_id: int | None = None, details: str = ""):
     db.execute(
         "INSERT INTO admin_audit(admin_id, action, target_id, details, ts) VALUES (?,?,?,?,?)",
@@ -1690,9 +1709,26 @@ async def panel_action(c: CallbackQuery):
         lines += [f"• {fmt_date(ts)} [{html.escape(source or '')}] {html.escape((details or '')[:160])}" for source,details,ts in recent] or ["Ошибок пока нет."]
         await c.message.edit_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Обновить",callback_data="panel:server")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
     elif action == "audit":
-        rows=db.execute("SELECT action,target_id,details,ts FROM admin_audit ORDER BY id DESC LIMIT 15").fetchall()
-        lines=["🧾 Журнал действий администратора",""]
-        lines += [f"• {fmt_date(ts)} — {html.escape(act)} {target or ''} {html.escape(details or '')}" for act,target,details,ts in rows] or ["Записей пока нет."]
+        rows=db.execute("SELECT admin_id,action,target_id,details,ts FROM admin_audit ORDER BY id DESC LIMIT 15").fetchall()
+        lines=["🧾 <b>Журнал действий администратора</b>","<i>Имена и @username вместо непонятных ID</i>",""]
+        for admin_id, act, target, details, ts in rows:
+            detail_text = details or ""
+            changed_by = re.search(r"changed_by=(\\d+)", detail_text)
+            actor_id = int(changed_by.group(1)) if changed_by else admin_id
+            if changed_by:
+                detail_text = detail_text.replace(changed_by.group(0), "изменил")
+            actor = audit_user_label(actor_id) if actor_id else "Система"
+            target_label = audit_user_label(target) if target else ""
+            lines.append(
+                f"• <b>{fmt_date(ts)}</b>\n"
+                f"👤 Кто: {actor}\n"
+                f"⚙️ Действие: <code>{html.escape(act)}</code>"
+                + (f"\n🎯 Кого: {target_label}" if target else "")
+                + (f"\n📝 Детали: {html.escape(detail_text)}" if detail_text else "")
+            )
+            lines.append("")
+        if not rows:
+            lines.append("Записей пока нет.")
         await c.message.edit_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Обновить",callback_data="panel:audit")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
     elif action == "export":
         rows = db.execute("SELECT conn_id,chat_id,msg_id,sender,text,mtype,file_id FROM msgs WHERE conn_id IN (SELECT conn_id FROM owners WHERE owner_id=?) ORDER BY chat_id,msg_id", (c.from_user.id,)).fetchall()
