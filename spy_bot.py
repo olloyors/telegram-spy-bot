@@ -1420,33 +1420,81 @@ async def on_start(m: Message):
     await m.answer(t("choose_lang", lang), reply_markup=LANG_KEYBOARD)
 
 
+def panel_home_text(user_id: int) -> str:
+    """Компактная главная страница панели с актуальными показателями."""
+    users = db.execute("SELECT COUNT(*) FROM user_profiles WHERE started=1").fetchone()[0]
+    active = db.execute(
+        "SELECT COUNT(*) FROM user_profiles WHERE started=1 AND last_active_at>=?",
+        (int(time.time()) - 86400,),
+    ).fetchone()[0]
+    downloads = db.execute(
+        "SELECT COUNT(*) FROM download_history WHERE success=1"
+    ).fetchone()[0]
+    role = "Владелец" if is_owner(user_id) else "Администратор"
+    return (
+        "🛠 <b>YASHIRIN BOT · CONTROL CENTER</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"🔐 Роль: <b>{role}</b>\n"
+        "📡 Система управления ботом\n\n"
+        "📈 <b>Краткая статистика</b>\n"
+        f"👥 Пользователей: <b>{users}</b>\n"
+        f"🟢 Активны за 24 часа: <b>{active}</b>\n"
+        f"📥 Успешных загрузок: <b>{downloads}</b>\n\n"
+        "Выберите нужный раздел ниже."
+    )
+
+
 def panel_keyboard(user_id: int):
-    # Владелец видит полную старую панель; администратор — только выданные ему разделы.
-    items = [
-        ("users", "👥 Пользователи", "users"),
-        ("youtube_quality", "🎞 Качество YouTube", "youtube_quality"),
-        ("search", "🔎 Поиск", "search"),
-        ("broadcast", "📣 Рассылка", "broadcast"),
-        ("subscriptions", "💎 Подписки", "subscriptions"),
-        ("blacklist", "🚫 Чёрный список", "blacklist"),
-        ("spam", "🛡 Антиспам", "antispam"),
-        ("analytics", "📊 Аналитика", "analytics"),
-        ("server", "🖥 Сервер и ошибки", "server"),
-        ("audit", "🧾 Журнал действий", "audit"),
-        ("features", "🧩 Функции", "features"),
-        ("storage", "💾 Хранилище", "storage"),
-        ("settings", "⚙️ Настройки", "settings"),
-        ("language", "🌐 Язык", "settings"),
-        ("export", "📤 Экспорт истории", "export"),
+    # Разделы сгруппированы по задачам; права доступа проверяются отдельно.
+    groups = [
+        [
+            ("users", "👥 Пользователи", "users"),
+            ("subscriptions", "💎 Подписки", "subscriptions"),
+        ],
+        [
+            ("search", "🔎 Поиск", "search"),
+            ("blacklist", "🚫 Чёрный список", "blacklist"),
+        ],
+        [
+            ("analytics", "📊 Аналитика", "analytics"),
+            ("server", "🖥 Сервер и ошибки", "server"),
+        ],
+        [
+            ("features", "🧩 Функции", "features"),
+            ("youtube_quality", "🎞 Качество YouTube", "youtube_quality"),
+        ],
+        [
+            ("spam", "🛡 Антиспам", "antispam"),
+            ("broadcast", "📣 Рассылка", "broadcast"),
+        ],
+        [
+            ("storage", "💾 Хранилище", "storage"),
+            ("settings", "⚙️ Настройки", "settings"),
+        ],
+        [
+            ("audit", "🧾 Журнал действий", "audit"),
+            ("language", "🌐 Язык", "settings"),
+        ],
     ]
-    visible = [
-        InlineKeyboardButton(text=label, callback_data=f"panel:{action}")
-        for action, label, permission in items
-        if has_admin_permission(user_id, permission)
-    ]
-    rows = [visible[i:i + 2] for i in range(0, len(visible), 2)]
+    rows = []
+    for group in groups:
+        row = [
+            InlineKeyboardButton(text=label, callback_data=f"panel:{action}")
+            for action, label, permission in group
+            if has_admin_permission(user_id, permission)
+        ]
+        if row:
+            rows.append(row)
     if is_owner(user_id):
-        rows.insert(5, [InlineKeyboardButton(text="👑 Управление администраторами", callback_data="panel:admins")])
+        rows.insert(0, [InlineKeyboardButton(
+            text="👑 Управление администраторами",
+            callback_data="panel:admins",
+        )])
+        if has_admin_permission(user_id, "export"):
+            rows.append([InlineKeyboardButton(
+                text="📤 Экспорт истории",
+                callback_data="panel:export",
+            )])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1473,7 +1521,7 @@ def features_keyboard():
 async def on_panel(m: Message):
     if not is_admin(m.from_user.id):
         return await m.answer("⛔ Доступ запрещён.")
-    await m.answer("🛠 Панель управления", reply_markup=panel_keyboard(m.from_user.id))
+    await m.answer(panel_home_text(m.from_user.id), parse_mode="HTML", reply_markup=panel_keyboard(m.from_user.id))
 
 
 _pending_admin_add: set[int] = set()
@@ -1513,7 +1561,7 @@ async def panel_action(c: CallbackQuery):
         _pending_admin_add.add(c.from_user.id)
         await c.message.answer("Отправьте Telegram ID пользователя, которому нужно выдать права администратора:", reply_markup=ForceReply(selective=True))
     elif action == "home":
-        await c.message.edit_text("🛠 Панель управления", reply_markup=panel_keyboard(c.from_user.id))
+        await c.message.edit_text(panel_home_text(c.from_user.id), parse_mode="HTML", reply_markup=panel_keyboard(c.from_user.id))
     elif action == "youtube_quality":
         cap = int(setting_value("youtube_quality_cap", "0"))
         options = [(0, "Автоматически — максимум доступного"), (360, "360p"), (480, "480p"), (720, "720p"), (1080, "1080p"), (1440, "1440p"), (2160, "2160p")]
