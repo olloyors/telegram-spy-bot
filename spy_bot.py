@@ -2904,43 +2904,67 @@ async def download_audio_native(url: str) -> tuple[str, dict]:
         raise
 
 
+MUSIC_SEARCH_CACHE = {}
+MUSIC_SEARCH_CACHE_TTL = 180
+MUSIC_SEARCH_CACHE_MAX = 100
+
+
 async def search_music_candidates(query: str, page: int = 0) -> list[dict]:
-    """Ищет до 10 вариантов на странице в YouTube и SoundCloud."""
-    loop = asyncio.get_running_loop()
+    """Параллельно ищет в YouTube и SoundCloud; кэширует выдачу на 3 минуты."""
+    normalized = " ".join(query.casefold().split())
+    now = time.monotonic()
+    cached = MUSIC_SEARCH_CACHE.get(normalized)
+    if cached and now - cached[0] < MUSIC_SEARCH_CACHE_TTL:
+        found = cached[1]
+    else:
+        loop = asyncio.get_running_loop()
 
-    def _search():
-        found, seen = [], set()
-        options = {
-            "quiet": True, "no_warnings": True, "skip_download": True,
-            "extract_flat": "in_playlist", "socket_timeout": 20,
-        }
-        with YoutubeDL(_with_local_cookies(options)) as ydl:
-            for prefix, source in (("scsearch10:", "SoundCloud"), ("ytsearch10:", "YouTube")):
-                try:
+        def _search_source(prefix: str, source: str) -> list[dict]:
+            results = []
+            options = {
+                "quiet": True, "no_warnings": True, "skip_download": True,
+                "extract_flat": "in_playlist", "socket_timeout": 12,
+            }
+            try:
+                # Отдельный экземпляр YoutubeDL на поток: экземпляр не разделяется
+                # между параллельными запросами к разным каталогам.
+                with YoutubeDL(_with_local_cookies(options)) as ydl:
                     data = ydl.extract_info(prefix + query, download=False)
-                    entries = (data or {}).get("entries") or []
-                    for item in entries:
-                        if not item:
-                            continue
-                        url = item.get("webpage_url") or item.get("url")
-                        if url and not str(url).startswith(("http://", "https://")):
-                            url = ("https://www.youtube.com/watch?v=" + str(url)
-                                   if source == "YouTube" else "https://soundcloud.com/" + str(url))
-                        if not url or url in seen:
-                            continue
-                        seen.add(url)
-                        found.append({
-                            "url": url, "source": source,
-                            "title": item.get("title") or query,
-                            "author": item.get("uploader") or item.get("channel") or "",
-                            "duration": item.get("duration"),
-                        })
-                except Exception as exc:
-                    logging.info("%s search unavailable: %s", source, clean_error(exc))
-        start = page * 10
-        return found[start:start + 10]
+                for item in (data or {}).get("entries") or []:
+                    if not item:
+                        continue
+                    url = item.get("webpage_url") or item.get("url")
+                    if url and not str(url).startswith(("http://", "https://")):
+                        url = ("https://www.youtube.com/watch?v=" + str(url)
+                               if source == "YouTube" else "https://soundcloud.com/" + str(url))
+                    if not url:
+                        continue
+                    results.append({
+                        "url": url, "source": source,
+                        "title": item.get("title") or query,
+                        "author": item.get("uploader") or item.get("channel") or "",
+                        "duration": item.get("duration"),
+                    })
+            except Exception as exc:
+                logging.info("%s search unavailable: %s", source, clean_error(exc))
+            return results
 
-    return await loop.run_in_executor(None, _search)
+        soundcloud, youtube = await asyncio.gather(
+            loop.run_in_executor(None, _search_source, "scsearch10:", "SoundCloud"),
+            loop.run_in_executor(None, _search_source, "ytsearch10:", "YouTube"),
+        )
+        found, seen = [], set()
+        for item in soundcloud + youtube:
+            if item["url"] not in seen:
+                seen.add(item["url"])
+                found.append(item)
+        MUSIC_SEARCH_CACHE[normalized] = (time.monotonic(), found)
+        if len(MUSIC_SEARCH_CACHE) > MUSIC_SEARCH_CACHE_MAX:
+            oldest = min(MUSIC_SEARCH_CACHE, key=lambda key: MUSIC_SEARCH_CACHE[key][0])
+            MUSIC_SEARCH_CACHE.pop(oldest, None)
+
+    start = max(0, page) * 10
+    return [dict(item) for item in found[start:start + 10]]
 
 
 
