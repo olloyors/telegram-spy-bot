@@ -524,6 +524,7 @@ ADMIN_PERMISSION_LABELS = [
     ("storage", "💾 Хранилище"),
     ("subscriptions", "💎 Подписки"),
     ("users", "👥 Пользователи"),
+    ("youtube_quality", "🎞 Качество YouTube"),
     ("antispam", "🛡 Антиспам"),
 ]
 db.commit()
@@ -716,6 +717,18 @@ def setting(key: str, default: bool = True) -> bool:
 
 def set_setting(key: str, value: bool):
     db.execute("INSERT OR REPLACE INTO bot_settings VALUES (?,?,?)", (OWNER_ID, key, "1" if value else "0"))
+    db.commit()
+
+
+def setting_value(key: str, default: str = "0") -> str:
+    if OWNER_ID is None:
+        return default
+    row = db.execute("SELECT value FROM bot_settings WHERE owner_id=? AND key=?", (OWNER_ID, key)).fetchone()
+    return row[0] if row else default
+
+
+def set_setting_value(key: str, value: str):
+    db.execute("INSERT OR REPLACE INTO bot_settings VALUES (?,?,?)", (OWNER_ID, key, str(value)))
     db.commit()
 
 
@@ -1368,6 +1381,7 @@ def panel_keyboard(user_id: int):
     # Владелец видит полную старую панель; администратор — только выданные ему разделы.
     items = [
         ("users", "👥 Пользователи", "users"),
+        ("youtube_quality", "🎞 Качество YouTube", "youtube_quality"),
         ("search", "🔎 Поиск", "search"),
         ("broadcast", "📣 Рассылка", "broadcast"),
         ("subscriptions", "💎 Подписки", "subscriptions"),
@@ -1432,7 +1446,7 @@ async def panel_action(c: CallbackQuery):
     # Сразу закрываем индикатор ожидания Telegram после нажатия кнопки.
     await c.answer()
     permission_for_action = {
-        "users": "users", "search": "search", "broadcast": "broadcast",
+        "users": "users", "youtube_quality": "youtube_quality", "search": "search", "broadcast": "broadcast",
         "subscriptions": "subscriptions", "blacklist": "blacklist",
         "spam": "antispam", "analytics": "analytics", "server": "server",
         "audit": "audit", "features": "features", "storage": "storage",
@@ -1457,6 +1471,12 @@ async def panel_action(c: CallbackQuery):
         await c.message.answer("Отправьте Telegram ID пользователя, которому нужно выдать права администратора:", reply_markup=ForceReply(selective=True))
     elif action == "home":
         await c.message.edit_text("🛠 Панель управления", reply_markup=panel_keyboard(c.from_user.id))
+    elif action == "youtube_quality":
+        cap = int(setting_value("youtube_quality_cap", "0"))
+        options = [(0, "Автоматически — максимум доступного"), (360, "360p"), (480, "480p"), (720, "720p"), (1080, "1080p"), (1440, "1440p"), (2160, "2160p")]
+        buttons = [[InlineKeyboardButton(text=("🟢 " if cap == value else "") + label, callback_data=f"ytq:set:{value}")] for value, label in options]
+        buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")])
+        await c.message.edit_text("🎞 Глобальное качество YouTube\n\nВыбранный предел действует для ВСЕХ пользователей. Администратор меняет общую настройку бота.", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
     elif action == "settings":
         await c.message.edit_text("⚙️ Настройки бота", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🌐 Выбрать язык", callback_data="panel:language")],[InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")]]))
     elif action == "language":
@@ -1720,6 +1740,25 @@ async def panel_spam_toggle(c: CallbackQuery):
     audit("spam_protection",None,"enabled" if enabled else "disabled")
     await c.answer("Защита включена" if enabled else "Защита выключена")
     await c.message.edit_text("🛡 Защита от спама\n\nСтатус: "+('Включена' if enabled else 'Выключена')+"\nЛимит: 8 сообщений за 10 секунд.",parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Выключить" if enabled else "Включить",callback_data="spam:toggle")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
+
+@dp.callback_query(F.data.startswith("ytq:set:"))
+async def set_global_youtube_quality(c: CallbackQuery):
+    if not has_admin_permission(c.from_user.id, "youtube_quality"):
+        return await c.answer("Нет права изменять общее качество YouTube.", show_alert=True)
+    try:
+        cap = int(c.data.rsplit(":", 1)[1])
+    except ValueError:
+        return await c.answer("Некорректное качество.", show_alert=True)
+    if cap not in {0, 360, 480, 720, 1080, 1440, 2160}:
+        return await c.answer("Недопустимое качество.", show_alert=True)
+    set_setting_value("youtube_quality_cap", str(cap))
+    audit("youtube_quality_cap", None, f"global_cap={cap or 'auto'} changed_by={c.from_user.id}")
+    options = [(0, "Автоматически — максимум доступного"), (360, "360p"), (480, "480p"), (720, "720p"), (1080, "1080p"), (1440, "1440p"), (2160, "2160p")]
+    buttons = [[InlineKeyboardButton(text=("🟢 " if cap == value else "") + label, callback_data=f"ytq:set:{value}")] for value, label in options]
+    buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="panel:home")])
+    await c.answer("Общая настройка обновлена для всех пользователей.")
+    await c.message.edit_text("🎞 Глобальное качество YouTube\n\nВыбранный предел действует для ВСЕХ пользователей.", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
 
 @dp.callback_query(F.data.startswith("toggle:"))
 async def toggle_feature(c: CallbackQuery):
@@ -2656,6 +2695,9 @@ async def on_social_link(m: Message):
     if YOUTUBE_RE.search(url):
         try:
             heights = await available_youtube_qualities(url)
+            cap = int(setting_value("youtube_quality_cap", "0"))
+            if cap > 0:
+                heights = [h for h in heights if h <= cap]
             if heights:
                 key = secrets.token_urlsafe(5).replace("-", "").replace("_", "")[:8]
                 PENDING_DOWNLOADS[key] = {"url": url, "user_id": m.from_user.id}
