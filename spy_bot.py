@@ -3493,26 +3493,78 @@ async def music_search_callback(c: CallbackQuery):
             return await c.answer("Некорректный выбор.", show_alert=True)
         if page != state["page"] or index < 0 or index >= len(state["items"]):
             return await c.answer("Результат устарел. Выполните поиск заново.", show_alert=True)
-        item = state["items"][index]
+        selected_item = state["items"][index]
         await c.answer("Скачиваю выбранную композицию…")
         await c.message.edit_text(
-            f"⏳ Загружаю: {html.escape(item.get('title') or state['query'])}",
+            f"⏳ Загружаю: {html.escape(selected_item.get('title') or state['query'])}",
             parse_mode="HTML",
         )
         path = None
+        item = selected_item
+        last_error = None
         try:
-            try:
-                path, meta = await download_audio(item["url"])
-            except Exception as convert_error:
-                if "ffmpeg" not in str(convert_error).lower():
-                    raise
-                path, meta = await download_audio_native(item["url"])
+            # Сначала выбранный результат, затем альтернативы из YouTube/SoundCloud.
+            # Поиск использует существующий кэш; сетевые запросы не дублируются без необходимости.
+            candidates = [selected_item]
+            for candidate_page in (0, 1):
+                try:
+                    alternatives = await search_music_candidates(state["query"], candidate_page)
+                except Exception as search_error:
+                    logging.info("Music fallback search failed: %s", clean_error(search_error))
+                    continue
+                for candidate in alternatives:
+                    if candidate.get("url") and all(
+                        candidate["url"] != existing.get("url") for existing in candidates
+                    ):
+                        candidates.append(candidate)
+
+            # Приоритет — другой источник: если SoundCloud отказал, первым пробуем YouTube, и наоборот.
+            candidates[1:] = sorted(
+                candidates[1:],
+                key=lambda candidate: (
+                    candidate.get("source") == selected_item.get("source"),
+                    candidate.get("source") or "",
+                ),
+            )
+            candidates = candidates[:6]
+
+            for attempt, candidate in enumerate(candidates, start=1):
+                item = candidate
+                try:
+                    if attempt > 1:
+                        await c.message.edit_text(
+                            "⚠️ Первый источник не отдал аудио. Пробую альтернативу "
+                            f"({html.escape(candidate.get('source') or 'другой источник')})…",
+                            parse_mode="HTML",
+                        )
+                    try:
+                        path, meta = await download_audio(candidate["url"])
+                    except Exception as convert_error:
+                        if "ffmpeg" not in str(convert_error).lower():
+                            raise
+                        path, meta = await download_audio_native(candidate["url"])
+                    break
+                except Exception as candidate_error:
+                    last_error = candidate_error
+                    logging.warning(
+                        "Music source %s failed (%s): %s",
+                        candidate.get("source", "unknown"),
+                        candidate.get("url", ""),
+                        clean_error(candidate_error),
+                    )
+                    if path:
+                        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+                        path = None
+
+            if not path:
+                raise last_error or RuntimeError("Все доступные музыкальные источники недоступны")
+
             title = meta.get("title") or item.get("title") or state["query"]
             author = meta.get("author") or item.get("author") or ""
             await c.message.answer_audio(
                 FSInputFile(path), title=title[:64] or None,
                 performer=author[:64] or None,
-                caption=f"🎵 {html.escape(title)}\nИсточник: {item['source']}"[:1024],
+                caption=f"🎵 {html.escape(title)}\nИсточник: {item.get('source', 'альтернативный поиск')}"[:1024],
             )
             record_service("Music search", True)
             record_feature_usage("music_search_download", c.from_user.id)
@@ -3524,8 +3576,9 @@ async def music_search_callback(c: CallbackQuery):
             record_service("Music search", False)
             record_error("music_search_download", exc)
             await c.message.edit_text(
-                "Не удалось получить аудиофайл из выбранного результата. Выберите другой вариант или откройте ссылку:\n"
-                + html.escape(item["url"]),
+                "Не удалось получить аудиофайл ни из выбранного результата, ни из альтернативных источников. "
+                "Откройте ссылку или выберите другой результат:\n"
+                + html.escape(item.get("url") or selected_item.get("url", "")),
                 disable_web_page_preview=True,
             )
         finally:
