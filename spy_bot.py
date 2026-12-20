@@ -1284,7 +1284,7 @@ VIDEO_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".avi")
 
 
 async def send_downloaded_file(target, path: str, caption: str | None, instagram: bool = False):
-    """Отправляет исходный файл без перекодирования; при отказе sendVideo — как документ."""
+    """Отправляет видео только методом sendVideo; документный fallback запрещён."""
     if isinstance(target, Message):
         send_video = target.answer_video
         send_photo = target.answer_photo
@@ -1309,12 +1309,11 @@ async def send_downloaded_file(target, path: str, caption: str | None, instagram
             await send_video(FSInputFile(path), caption=caption)
             return
         except TelegramBadRequest as exc:
-            logging.warning(
-                "Telegram rejected video presentation; retrying original as document: %s",
-                clean_error(exc),
-            )
-            await send_document(FSInputFile(path), caption=caption)
-            return
+            logging.warning("Telegram rejected video; document fallback is disabled: %s", clean_error(exc))
+            raise RuntimeError(
+                "Telegram не смог отправить этот файл именно как видео. "
+                "Файл не отправлен документом, качество оригинала не изменялось."
+            ) from exc
 
     try:
         await send_photo(FSInputFile(path), caption=caption)
