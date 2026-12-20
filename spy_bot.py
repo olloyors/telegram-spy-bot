@@ -2330,6 +2330,98 @@ async def on_stats(m: Message):
     await m.answer(text)
 
 
+LOAD_TEST_LOCK = asyncio.Lock()
+
+
+@dp.message(Command("loadtest"))
+async def run_owner_load_test(m: Message):
+    """Небольшой контролируемый тест SQLite на рабочем экземпляре."""
+    if not is_owner(m.from_user.id):
+        return await m.answer("⛔ Нагрузочный тест доступен только владельцу.")
+    if LOAD_TEST_LOCK.locked():
+        return await m.answer("⏳ Нагрузочный тест уже выполняется.")
+    async with LOAD_TEST_LOCK:
+        status = await m.answer(
+            "🧪 <b>Тест нагрузки запущен</b>\n"
+            "Проверяю SQLite на 10, 25 и 50 параллельных задачах. "
+            "Тестовые сообщения пользователям не отправляются.",
+            parse_mode="HTML",
+        )
+        run_id = f"load-{m.from_user.id}-{time.time_ns()}"
+        results = []
+        try:
+            def setup_probe():
+                conn = sqlite3.connect(DB_PATH, timeout=10.0)
+                try:
+                    conn.execute("PRAGMA busy_timeout=10000")
+                    conn.execute("""CREATE TABLE IF NOT EXISTS load_test_probe (
+                        run_id TEXT NOT NULL, worker INTEGER NOT NULL,
+                        iteration INTEGER NOT NULL, created_at REAL NOT NULL
+                    )""")
+                    conn.commit()
+                finally:
+                    conn.close()
+
+            await asyncio.to_thread(setup_probe)
+
+            async def worker_task(worker_id: int, rounds: int = 8):
+                def work():
+                    conn = sqlite3.connect(DB_PATH, timeout=10.0)
+                    try:
+                        conn.execute("PRAGMA busy_timeout=10000")
+                        for iteration in range(rounds):
+                            conn.execute(
+                                "INSERT INTO load_test_probe(run_id,worker,iteration,created_at) VALUES(?,?,?,?)",
+                                (run_id, worker_id, iteration, time.time()),
+                            )
+                            conn.execute("SELECT COUNT(*) FROM msgs").fetchone()
+                            conn.execute("SELECT COUNT(*) FROM events").fetchone()
+                            conn.commit()
+                    finally:
+                        conn.close()
+                await asyncio.to_thread(work)
+
+            for concurrency in (10, 25, 50):
+                started = time.perf_counter()
+                await asyncio.gather(*(worker_task(i) for i in range(concurrency)))
+                elapsed = time.perf_counter() - started
+                results.append((concurrency, concurrency * 8, elapsed,
+                                (concurrency * 8) / elapsed if elapsed else 0))
+
+            cleanup = sqlite3.connect(DB_PATH, timeout=10.0)
+            try:
+                cleanup.execute("DELETE FROM load_test_probe WHERE run_id=?", (run_id,))
+                cleanup.commit()
+            finally:
+                cleanup.close()
+
+            lines = [
+                "✅ <b>Нагрузочный тест SQLite завершён</b>", "",
+                "Параллельные задачи | Операции | Время | Опер./с",
+            ]
+            for concurrency, operations, elapsed, rate in results:
+                lines.append(f"{concurrency} | {operations} | {elapsed:.2f} с | {rate:.1f}")
+            lines += [
+                "",
+                "Проверялись реальные чтения таблиц msgs/events и временные записи с последующей очисткой.",
+                "Это тест базы данных, а не массовая отправка Telegram-сообщений.",
+            ]
+            await status.edit_text("\n".join(lines), parse_mode="HTML")
+        except Exception as exc:
+            try:
+                cleanup = sqlite3.connect(DB_PATH, timeout=10.0)
+                cleanup.execute("DELETE FROM load_test_probe WHERE run_id=?", (run_id,))
+                cleanup.commit()
+                cleanup.close()
+            except Exception:
+                pass
+            logging.exception("Owner load test failed")
+            await status.edit_text(
+                "❌ Тест остановлен из-за ошибки: " + html.escape(clean_error(exc)),
+                parse_mode="HTML",
+            )
+
+
 @dp.message(Command("featurestats"))
 async def feature_user_stats(m: Message):
     if not is_admin(m.from_user.id):
