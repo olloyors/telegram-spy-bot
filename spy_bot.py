@@ -1713,7 +1713,7 @@ async def panel_action(c: CallbackQuery):
         lines=["🧾 <b>Журнал действий администратора</b>","<i>Имена и @username вместо непонятных ID</i>",""]
         for admin_id, act, target, details, ts in rows:
             detail_text = details or ""
-            changed_by = re.search(r"changed_by=(\\d+)", detail_text)
+            changed_by = re.search(r"changed_by=(\d+)", detail_text)
             actor_id = int(changed_by.group(1)) if changed_by else admin_id
             if changed_by:
                 detail_text = detail_text.replace(changed_by.group(0), "изменил")
