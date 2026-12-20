@@ -2436,64 +2436,22 @@ async def run_owner_load_test(m: Message):
             )
 
 
-TG_SEND_TEST_LOCK = asyncio.Lock()
-
-
-@dp.message(Command("tgloadtest"))
-async def run_owner_telegram_send_test(m: Message):
-    """Отправляет ровно 10 тестовых сообщений только в личный чат владельца."""
-    if not is_owner(m.from_user.id):
-        return await m.answer("⛔ Тест отправки доступен только владельцу.")
-    if m.chat.type != "private":
-        return await m.answer("Откройте личный чат с ботом и запустите /tgloadtest там.")
-    if TG_SEND_TEST_LOCK.locked():
-        return await m.answer("⏳ Тест отправки уже выполняется.")
-    async with TG_SEND_TEST_LOCK:
-        started = time.perf_counter()
-        await m.answer(
-            "🧪 Начинаю тест Telegram Bot API: 10 сообщений будут отправлены "
-            "только в этот личный чат. Другие пользователи не затрагиваются."
-        )
-        sent = 0
-        errors = []
-        for index in range(1, 11):
-            try:
-                await m.answer(f"ТЕСТОВОЕ СООБЩЕНИЕ {index}/10 — проверка отправки Telegram.")
-                sent += 1
-            except Exception as exc:
-                errors.append(f"{index}: {clean_error(exc)}")
-                logging.exception("Telegram send load test failed at message %s", index)
-                break
-            if index < 10:
-                await asyncio.sleep(0.8)
-        elapsed = time.perf_counter() - started
-        report = (
-            "✅ <b>Тест отправки завершён</b>\\n"
-            f"Успешно отправлено: <b>{sent}/10</b>\\n"
-            f"Ошибок: <b>{len(errors)}</b>\\n"
-            f"Время: <b>{elapsed:.2f} с</b>"
-        )
-        if errors:
-            report += "\\nПоследняя ошибка: " + html.escape(errors[-1])
-        await m.answer(report, parse_mode="HTML")
-
-
 TG_MESSAGE_TEST_LOCK = asyncio.Lock()
 
 
 @dp.message(Command("tgloadtest"))
 async def run_owner_telegram_message_test(m: Message):
-    """Отправляет ровно 10 тестовых сообщений только в чат владельца, вызвавшего команду."""
+    """Отправляет ровно 10 тестовых сообщений только в личный чат владельца."""
     if not is_owner(m.from_user.id):
         return await m.answer("⛔ Тест отправки доступен только владельцу.")
-    if m.chat.type not in ("private", "group", "supergroup"):
-        return await m.answer("⛔ Запустите тест в личном чате с ботом или в своей тестовой группе.")
+    if m.chat.type != "private":
+        return await m.answer("Открой личный чат с ботом и запусти /tgloadtest там.")
     if TG_MESSAGE_TEST_LOCK.locked():
         return await m.answer("⏳ Тест отправки уже выполняется.")
     async with TG_MESSAGE_TEST_LOCK:
         status = await m.answer(
-            "🧪 Начинаю тест Telegram API: 10 сообщений будут отправлены только в этот чат. "
-            "Другие пользователи не затрагиваются."
+            "🧪 Начинаю тест Telegram API: ровно 10 сообщений будут отправлены "
+            "только в этот личный чат. Другие пользователи не затрагиваются."
         )
         sent = 0
         errors = []
@@ -2502,24 +2460,25 @@ async def run_owner_telegram_message_test(m: Message):
             try:
                 await bot.send_message(
                     m.chat.id,
-                    f"🧪 ТЕСТОВОЕ СООБЩЕНИЕ {index}/10\\nПроверка отправки Telegram API."
+                    f"🧪 ТЕСТОВОЕ СООБЩЕНИЕ {index}/10\nПроверка отправки Telegram API."
                 )
                 sent += 1
             except Exception as exc:
                 errors.append(f"{index}: {clean_error(exc)}")
                 logging.exception("Telegram message load test failed at message %s", index)
+                break
             if index < 10:
-                await asyncio.sleep(0.7)
+                await asyncio.sleep(0.8)
         elapsed = time.perf_counter() - started
         report = (
-            "✅ <b>Тест Telegram API завершён</b>\\n"
-            f"Успешно отправлено: <b>{sent}/10</b>\\n"
-            f"Ошибок: <b>{len(errors)}</b>\\n"
-            f"Время: <b>{elapsed:.2f} с</b>\\n"
-            "Получатель: только чат, из которого запущена команда."
+            "✅ <b>Тест Telegram API завершён</b>\n"
+            f"Успешно отправлено: <b>{sent}/10</b>\n"
+            f"Ошибок: <b>{len(errors)}</b>\n"
+            f"Время: <b>{elapsed:.2f} с</b>\n"
+            "Получатель: только личный чат владельца."
         )
         if errors:
-            report += "\\n\\nОшибки:\\n" + html.escape("\\n".join(errors[:5]))
+            report += "\n\nОшибка: " + html.escape(errors[-1])
         await status.edit_text(report, parse_mode="HTML")
 
 
