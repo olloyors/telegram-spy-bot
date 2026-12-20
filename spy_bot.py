@@ -204,7 +204,7 @@ DIRECT_AUDIO_RE = re.compile(
 )
 
 # Собственный лимит размера скачивания отключён.
-YOUTUBE_FORMAT = "bv*[height<=720]+ba/b[height<=720]/b"
+YOUTUBE_FORMAT = "bv*+ba/b"
 PENDING_DOWNLOADS = {}  # временные запросы выбора качества в личном чате
 PENDING_DB_IMPORTS = set()  # владельцы, ожидающие загрузку резервной SQLite-базы
 
@@ -239,9 +239,10 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
         "sleep_interval_requests": 1,
     }
     if YOUTUBE_RE.search(url):
+        # По умолчанию берём лучшее доступное качество без искусственного лимита 720p.
+        # Если пользователь явно выбрал качество, учитываем его без дополнительного потолка.
         if quality_height:
-            quality_height = min(int(quality_height), 720)
-            # Никогда не загружаем YouTube выше 720p.
+            quality_height = max(1, int(quality_height))
             opts["format"] = f"bv*[height<={quality_height}]+ba/b[height<={quality_height}]/b"
         else:
             opts["format"] = YOUTUBE_FORMAT
@@ -264,8 +265,8 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
                 ]
             else:
                 format_candidates = [
-                    "bv*[height<=720]+ba/b[height<=720]/b",
-                    "b[height<=720]",
+                    "bv*+ba/b",
+                    "b",
                 ]
         is_instagram = bool(INSTAGRAM_RE.search(url))
         for attempt, fmt in enumerate(format_candidates, start=1):
@@ -1283,7 +1284,7 @@ VIDEO_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".avi")
 
 
 async def send_downloaded_file(target, path: str, caption: str | None, instagram: bool = False):
-    """Smart-send: preserve compatible small originals; transcode only when required."""
+    """Отправляет исходный файл без перекодирования; при отказе sendVideo — как документ."""
     if isinstance(target, Message):
         send_video = target.answer_video
         send_photo = target.answer_photo
@@ -1297,99 +1298,23 @@ async def send_downloaded_file(target, path: str, caption: str | None, instagram
     lower_path = path.lower()
     is_video = lower_path.endswith(VIDEO_EXTS)
     file_size = os.path.getsize(path) if os.path.isfile(path) else 0
-    needs_transcode = False
-
-    if is_video and instagram:
-        # Instagram: не запускаем проблемное перекодирование; отправляем исходный файл.
-        # Если Telegram не примет его как видео, отправляем как документ, сохраняя файл.
-        try:
-            await send_video(FSInputFile(path), caption=caption)
-        except TelegramBadRequest:
-            await send_document(FSInputFile(path), caption=caption)
-        return
+    if file_size <= 0:
+        raise RuntimeError("Скачанный файл пустой или не найден.")
 
     if is_video:
-        # Like the supplied client plugin: do not re-encode an already compatible original.
-        video_codec = audio_codec = None
+        # Используем глобальный Bot с TELEGRAM_LOCAL_API_URL, если он настроен.
+        # Не меняем кодек, разрешение, битрейт, контейнер или аудиодорожку.
+        logging.info("Sending original video without transcoding (%s bytes)", file_size)
         try:
-            probe = subprocess.run(
-                ["ffprobe", "-v", "error", "-select_streams", "v:0",
-                 "-show_entries", "stream=codec_name", "-of", "default=noprint_wrappers=1:nokey=1", path],
-                check=True, capture_output=True, text=True, timeout=30,
-            )
-            video_codec = probe.stdout.strip().splitlines()[0].lower()
-            audio_probe = subprocess.run(
-                ["ffprobe", "-v", "error", "-select_streams", "a:0",
-                 "-show_entries", "stream=codec_name", "-of", "default=noprint_wrappers=1:nokey=1", path],
-                check=True, capture_output=True, text=True, timeout=30,
-            )
-            audio_codec = audio_probe.stdout.strip().splitlines()[0].lower() if audio_probe.stdout.strip() else None
-        except (OSError, IndexError, subprocess.SubprocessError) as exc:
-            logging.warning("Could not inspect video codecs; will transcode: %s", clean_error(exc))
-
-        compatible_original = (
-            lower_path.endswith((".mp4", ".m4v"))
-            and video_codec == "h264"
-            and audio_codec in ("aac", None)
-            and file_size > 0
-        )
-        needs_transcode = not compatible_original
-
-        if not needs_transcode:
-            logging.info("Sending original video without re-encoding (%s bytes)", file_size)
             await send_video(FSInputFile(path), caption=caption)
             return
-
-        mp4_path = os.path.splitext(path)[0] + "_telegram.mp4"
-        try:
-            duration_probe = subprocess.run(
-                ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                 "-of", "default=noprint_wrappers=1:nokey=1", path],
-                check=True, capture_output=True, text=True, timeout=30,
+        except TelegramBadRequest as exc:
+            logging.warning(
+                "Telegram rejected video presentation; retrying original as document: %s",
+                clean_error(exc),
             )
-            duration = max(float(duration_probe.stdout.strip()), 1.0)
-            target_bytes = 44 * 1024 * 1024
-            audio_kbps = 96
-            total_kbps = (target_bytes * 8 / duration) / 1000
-            video_kbps = max(120, int((total_kbps - audio_kbps) * 0.92))
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-i", path,
-                    "-vf", "scale=min(1280\\,iw):-2",
-                    "-c:v", "libx264", "-preset", "veryfast",
-                    "-b:v", f"{video_kbps}k", "-maxrate", f"{video_kbps}k",
-                    "-bufsize", f"{video_kbps * 2}k",
-                    "-c:a", "aac", "-b:a", f"{audio_kbps}k",
-                    "-movflags", "+faststart", mp4_path,
-                ],
-                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                timeout=900,
-            )
-            if os.path.isfile(mp4_path) and os.path.getsize(mp4_path) > 0:
-                await send_video(FSInputFile(mp4_path), caption=caption)
-                return
-            logging.warning("Compressed video still exceeds Telegram upload limit; size=%s",
-                            os.path.getsize(mp4_path) if os.path.isfile(mp4_path) else 0)
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            stderr = getattr(exc, "stderr", None)
-            if isinstance(stderr, bytes):
-                stderr = stderr.decode("utf-8", errors="replace")
-            logging.warning("Video compression failed: %s; ffmpeg stderr: %s",
-                            clean_error(exc), (stderr or "")[-3000:])
-
-        # If compression did not produce an uploadable file, return a clear error
-        # rather than retrying the oversized original and producing Request Entity Too Large.
-        if not os.path.isfile(mp4_path) or os.path.getsize(mp4_path) <= 0:
-            if instagram and 0 < file_size <= 49 * 1024 * 1024:
-                logging.warning(
-                    "Instagram transcode failed; sending original video (%s bytes)", file_size
-                )
-                await send_video(FSInputFile(path), caption=caption)
-                return
-            raise RuntimeError("Не удалось подготовить видеофайл для отправки в Telegram.")
-
-        await send_video(FSInputFile(mp4_path), caption=caption)
-        return
+            await send_document(FSInputFile(path), caption=caption)
+            return
 
     try:
         await send_photo(FSInputFile(path), caption=caption)
