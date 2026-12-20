@@ -204,7 +204,7 @@ DIRECT_AUDIO_RE = re.compile(
 )
 
 # Собственный лимит размера скачивания отключён.
-YOUTUBE_FORMAT = "bv*+ba/b"
+YOUTUBE_FORMAT = "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
 PENDING_DOWNLOADS = {}  # временные запросы выбора качества в личном чате
 PENDING_DB_IMPORTS = set()  # владельцы, ожидающие загрузку резервной SQLite-базы
 
@@ -243,10 +243,17 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
         # Если пользователь явно выбрал качество, учитываем его без дополнительного потолка.
         if quality_height:
             quality_height = max(1, int(quality_height))
-            opts["format"] = f"bv*[height<={quality_height}]+ba/b[height<={quality_height}]/b"
+            # Prefer MP4 video + M4A audio, then a ready MP4. If unavailable,
+            # retain the best source format without reducing resolution/bitrate.
+            opts["format"] = (
+                f"bv*[height<={quality_height}][ext=mp4]+ba[ext=m4a]/"
+                f"b[height<={quality_height}][ext=mp4]/"
+                f"bv*[height<={quality_height}]+ba/b[height<={quality_height}]/b"
+            )
         else:
             opts["format"] = YOUTUBE_FORMAT
         opts["noplaylist"] = True
+        opts["merge_output_format"] = "mp4"
     else:
         opts["noplaylist"] = False  # карусели Instagram скачиваются целиком
 
@@ -260,12 +267,12 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
         if YOUTUBE_RE.search(url):
             if quality_height:
                 format_candidates = [
-                    f"bv*[height<={quality_height}]+ba/b[height<={quality_height}]/b",
+                    f"bv*[height<={quality_height}][ext=mp4]+ba[ext=m4a]/b[height<={quality_height}][ext=mp4]/bv*[height<={quality_height}]+ba/b[height<={quality_height}]/b",
                     f"b[height<={quality_height}]",
                 ]
             else:
                 format_candidates = [
-                    "bv*+ba/b",
+                    "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
                     "b",
                 ]
         is_instagram = bool(INSTAGRAM_RE.search(url))
@@ -349,7 +356,7 @@ async def available_youtube_qualities(url: str) -> list[int]:
             info = ydl.extract_info(url, download=False)
         heights = {int(f["height"]) for f in info.get("formats", [])
                    if f.get("height") and f.get("vcodec") != "none"}
-        return sorted((h for h in heights if h <= 720), reverse=True)
+        return sorted(heights, reverse=True)
     return await loop.run_in_executor(None, _probe)
 
 
@@ -2657,7 +2664,7 @@ async def on_social_link(m: Message):
                     PENDING_DOWNLOADS.pop(next(iter(PENDING_DOWNLOADS)))
                 return await m.answer(
                     "Выберите качество видео или скачайте только аудио:",
-                    reply_markup=quality_keyboard(key, [h for h in heights if h <= 720][:8]),
+                    reply_markup=quality_keyboard(key, heights[:8]),
                 )
         except Exception as e:
             record_error("youtube_probe", e)
