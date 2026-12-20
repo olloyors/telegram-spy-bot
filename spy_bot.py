@@ -243,12 +243,12 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
         # Если пользователь явно выбрал качество, учитываем его без дополнительного потолка.
         if quality_height:
             quality_height = max(1, int(quality_height))
-            # Prefer MP4 video + M4A audio, then a ready MP4. If unavailable,
-            # retain the best source format without reducing resolution/bitrate.
+            # Respect the user's selected maximum height in every fallback.
+            # Prefer MP4/M4A, then any source format within the selected limit.
             opts["format"] = (
                 f"bv*[height<={quality_height}][ext=mp4]+ba[ext=m4a]/"
                 f"b[height<={quality_height}][ext=mp4]/"
-                f"bv*[height<={quality_height}]+ba/b[height<={quality_height}]/b"
+                f"bv*[height<={quality_height}]+ba/b[height<={quality_height}]"
             )
         else:
             opts["format"] = YOUTUBE_FORMAT
@@ -267,7 +267,7 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
         if YOUTUBE_RE.search(url):
             if quality_height:
                 format_candidates = [
-                    f"bv*[height<={quality_height}][ext=mp4]+ba[ext=m4a]/b[height<={quality_height}][ext=mp4]/bv*[height<={quality_height}]+ba/b[height<={quality_height}]/b",
+                    f"bv*[height<={quality_height}][ext=mp4]+ba[ext=m4a]/b[height<={quality_height}][ext=mp4]/bv*[height<={quality_height}]+ba/b[height<={quality_height}]",
                     f"b[height<={quality_height}]",
                 ]
             else:
