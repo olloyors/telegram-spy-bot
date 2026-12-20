@@ -1522,11 +1522,21 @@ async def panel_action(c: CallbackQuery):
             """SELECT p.user_id, p.first_name, p.username,
                       COALESCE(l.plan, 'Unlimited'), COALESCE(l.daily_limit, -1),
                       COALESCE(l.blocked, 0), COALESCE(l.allow_mp3, 1),
-                      COALESCE(u.downloads, 0)
+                      COALESCE(u.downloads, 0),
+                      COALESCE(f.yt, 0), COALESCE(f.ig, 0), COALESCE(f.mp3, 0),
+                      COALESCE(f.music_search, 0), COALESCE(f.music_download, 0)
                FROM user_profiles p
                LEFT JOIN user_limits l ON l.user_id=p.user_id
-               LEFT JOIN user_usage u ON u.user_id=p.user_id
-                 AND u.day=?
+               LEFT JOIN user_usage u ON u.user_id=p.user_id AND u.day=?
+               LEFT JOIN (
+                   SELECT user_id,
+                       SUM(CASE WHEN feature='youtube_video' THEN uses ELSE 0 END) AS yt,
+                       SUM(CASE WHEN feature='instagram_video' THEN uses ELSE 0 END) AS ig,
+                       SUM(CASE WHEN feature='mp3_download' THEN uses ELSE 0 END) AS mp3,
+                       SUM(CASE WHEN feature='music_search' THEN uses ELSE 0 END) AS music_search,
+                       SUM(CASE WHEN feature='music_search_download' THEN uses ELSE 0 END) AS music_download
+                   FROM user_feature_usage GROUP BY user_id
+               ) f ON f.user_id=p.user_id
                WHERE p.started=1
                ORDER BY p.registered_at DESC LIMIT 30""",
             (time.strftime("%Y-%m-%d", time.gmtime()),),
@@ -1534,8 +1544,9 @@ async def panel_action(c: CallbackQuery):
         lines = [
             f"{uid} | {html.escape('@' + username if username else (name or 'Без имени'))} | {html.escape(plan)} | "
             f"{used}/{limit if limit >= 0 else '∞'} | "
-            f"{'БЛОК' if blocked else 'активен'} | MP3: {'да' if mp3 else 'нет'}"
-            for uid, name, username, plan, limit, blocked, mp3, used in rows
+            f"{'БЛОК' if blocked else 'активен'} | MP3: {'да' if mp3 else 'нет'}\n"
+            f"   📊 YT:{yt} IG:{ig} MP3:{mp3_uses} Поиск:{music_search} Треки:{music_download}"
+            for uid, name, username, plan, limit, blocked, mp3, used, yt, ig, mp3_uses, music_search, music_download in rows
         ]
         help_text = (
             "👥 Управление пользователями\n\n"
