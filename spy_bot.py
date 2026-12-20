@@ -618,6 +618,11 @@ db.execute("""CREATE TABLE IF NOT EXISTS feature_usage (
     feature TEXT PRIMARY KEY, uses INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
 )""")
+db.execute("""CREATE TABLE IF NOT EXISTS user_feature_usage (
+    user_id INTEGER NOT NULL, feature TEXT NOT NULL,
+    uses INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, feature)
+)""")
 db.commit()
 
 
@@ -665,13 +670,21 @@ def record_service(service: str, success: bool):
     db.commit()
 
 
-def record_feature_usage(feature: str):
-    """Считает успешные использования функций отдельно от загрузок по платформам."""
+def record_feature_usage(feature: str, user_id: int):
+    """Считает успешные использования функций глобально и по каждому пользователю."""
+    now = int(time.time())
     db.execute(
         """INSERT INTO feature_usage(feature, uses, updated_at) VALUES (?,1,?)
            ON CONFLICT(feature) DO UPDATE SET
              uses=uses+1, updated_at=excluded.updated_at""",
-        (feature, int(time.time())),
+        (feature, now),
+    )
+    db.execute(
+        """INSERT INTO user_feature_usage(user_id, feature, uses, updated_at)
+           VALUES (?, ?, 1, ?)
+           ON CONFLICT(user_id, feature) DO UPDATE SET
+             uses=uses+1, updated_at=excluded.updated_at""",
+        (int(user_id), feature, now),
     )
     db.commit()
 
@@ -1579,6 +1592,20 @@ async def panel_action(c: CallbackQuery):
         feature_rows = db.execute("SELECT feature, uses FROM feature_usage ORDER BY uses DESC, feature").fetchall()
         lines=["📊 Аналитика","",f"Пользователей: {total}",f"Активны за 24 часа: {active}",f"Успешных загрузок: {downloads}","","📌 Использование функций:"]
         lines += [f"• {html.escape(feature_labels.get(k, k))} — {n} раз" for k,n in feature_rows] or ["Пока нет данных по функциям."]
+        lines += ["","👤 Активность по пользователям:"]
+        user_totals = db.execute(
+            """SELECT u.user_id, SUM(u.uses) AS total,
+                      COALESCE(p.first_name, bc.first_name, '') AS first_name,
+                      COALESCE(p.username, bc.username, '') AS username
+               FROM user_feature_usage u
+               LEFT JOIN user_profiles p ON p.user_id=u.user_id
+               LEFT JOIN business_contacts bc ON bc.user_id=u.user_id
+               GROUP BY u.user_id ORDER BY total DESC, u.user_id LIMIT 20"""
+        ).fetchall()
+        lines += [
+            f"• {html.escape('@' + username if username else (name or 'Без имени'))} (<code>{uid}</code>) — {total} использ."
+            for uid, total, name, username in user_totals
+        ] or ["Пока нет пользовательской статистики."]
         lines += ["","Популярные сервисы:"]
         lines += [f"• {html.escape(a)} — {b} запросов, успешно {c}, ошибок {d}" for a,b,c,d in services] or ["Статистика сервисов пока пуста."]
         await c.message.edit_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🖥 Ошибки",callback_data="panel:server")],[InlineKeyboardButton(text="⬅️ Назад",callback_data="panel:home")]]))
@@ -2193,6 +2220,41 @@ async def on_stats(m: Message):
     await m.answer(text)
 
 
+@dp.message(Command("featurestats"))
+async def feature_user_stats(m: Message):
+    if not is_admin(m.from_user.id):
+        return await m.answer("⛔ Доступ запрещён.")
+    parts = (m.text or "").split(maxsplit=1)
+    if len(parts) != 2 or not parts[1].strip().isdigit():
+        return await m.answer("Использование: /featurestats USER_ID")
+    uid = int(parts[1].strip())
+    profile = db.execute(
+        """SELECT COALESCE(p.first_name, bc.first_name, ''),
+                  COALESCE(p.username, bc.username, '')
+           FROM (SELECT ? AS user_id) x
+           LEFT JOIN user_profiles p ON p.user_id=x.user_id
+           LEFT JOIN business_contacts bc ON bc.user_id=x.user_id""", (uid,)
+    ).fetchone()
+    counts = dict(db.execute(
+        "SELECT feature, uses FROM user_feature_usage WHERE user_id=?", (uid,)
+    ).fetchall())
+    labels = {
+        "youtube_video": "Видео YouTube",
+        "instagram_video": "Видео Instagram",
+        "mp3_download": "MP3 по ссылке/кнопке",
+        "music_search": "Поиск музыки",
+        "music_search_download": "Скачивание найденной музыки",
+    }
+    name, username = profile or ("", "")
+    display = "@" + username if username else (name or "Без имени")
+    lines = ["👤 Статистика функций пользователя", f"Пользователь: {html.escape(display)}",
+             f"Telegram ID: <code>{uid}</code>", ""]
+    for key, label in labels.items():
+        lines.append(f"• {label}: {counts.get(key, 0)}")
+    lines.append(f"\nВсего использований: {sum(counts.values())}")
+    await m.answer("\n".join(lines), parse_mode="HTML")
+
+
 @dp.message(Command("users"))
 async def admin_users(m: Message):
     if not is_admin(m.from_user.id):
@@ -2618,7 +2680,7 @@ async def on_mp3(m: Message):
             title=meta.get("title") or None,
             performer=meta.get("author") or None,
         )
-        record_feature_usage("mp3_download")
+        record_feature_usage("mp3_download", m.from_user.id)
         if OWNER_ID is None or m.from_user.id != OWNER_ID:
             record_user_download(m.from_user.id, service="MP3")
     finally:
@@ -2666,7 +2728,7 @@ async def on_download_choice(c: CallbackQuery):
                 if path:
                     shutil.rmtree(os.path.dirname(path), ignore_errors=True)
             service = item.get("service", "YouTube") + " MP3"
-            record_feature_usage("mp3_download")
+            record_feature_usage("mp3_download", item.get("stats_user_id", c.from_user.id))
         else:
             height = int(value)
             files, meta = await download_media(url, quality_height=height)
@@ -2677,7 +2739,7 @@ async def on_download_choice(c: CallbackQuery):
                 finally:
                     shutil.rmtree(os.path.dirname(path), ignore_errors=True)
             service = f"YouTube {height}p"
-            record_feature_usage("youtube_video")
+            record_feature_usage("youtube_video", item.get("stats_user_id", c.from_user.id))
         record_service(service, True)
         stats_user_id = item.get("stats_user_id", c.from_user.id)
         if OWNER_ID is None or stats_user_id != OWNER_ID:
@@ -2728,7 +2790,7 @@ async def on_social_link(m: Message):
                 heights = [h for h in heights if h <= cap]
             if heights:
                 key = secrets.token_urlsafe(5).replace("-", "").replace("_", "")[:8]
-                PENDING_DOWNLOADS[key] = {"url": url, "user_id": m.from_user.id}
+                PENDING_DOWNLOADS[key] = {"url": url, "user_id": m.from_user.id, "stats_user_id": m.from_user.id}
                 # Ограничиваем число незавершённых запросов в памяти.
                 while len(PENDING_DOWNLOADS) > 500:
                     PENDING_DOWNLOADS.pop(next(iter(PENDING_DOWNLOADS)))
@@ -2751,9 +2813,9 @@ async def on_social_link(m: Message):
                     shutil.rmtree(os.path.dirname(path), ignore_errors=True)
             record_service(service, True)
             if service == "YouTube":
-                record_feature_usage("youtube_video")
+                record_feature_usage("youtube_video", m.from_user.id)
             elif service == "Instagram":
-                record_feature_usage("instagram_video")
+                record_feature_usage("instagram_video", m.from_user.id)
             if OWNER_ID is None or m.from_user.id != OWNER_ID:
                 record_user_download(m.from_user.id, service=service)
             key = secrets.token_urlsafe(5).replace("-", "").replace("_", "")[:8]
@@ -2989,7 +3051,7 @@ async def on_music_search_text(m: Message):
                 "Проверьте текст и попробуйте ещё раз."
             )
             return
-        record_feature_usage("music_search")
+        record_feature_usage("music_search", m.from_user.id)
         PENDING_MUSIC_SEARCHES[m.chat.id] = {
             "user_id": m.from_user.id, "query": query, "page": 0, "items": items,
         }
@@ -3076,7 +3138,7 @@ async def music_search_callback(c: CallbackQuery):
                 caption=f"🎵 {html.escape(title)}\nИсточник: {item['source']}"[:1024],
             )
             record_service("Music search", True)
-            record_feature_usage("music_search_download")
+            record_feature_usage("music_search_download", c.from_user.id)
             if OWNER_ID is None or c.from_user.id != OWNER_ID:
                 record_user_download(c.from_user.id, service="Music search")
             PENDING_MUSIC_SEARCHES.pop(chat_id, None)
@@ -3162,60 +3224,38 @@ async def on_message(m: Message):
         }.get(service)
         if platform_setting and not setting(platform_setting):
             return
-        if service != "YouTube":
-            files = []
-            try:
-                files, meta = await download_media(match.group(0))
-                prefix = t("media_from_contact", lang).format(name=m.from_user.full_name)
-                caption = build_meta_caption(meta, lang, prefix=prefix)
-                for i, path in enumerate(files):
-                    try:
-                        await send_downloaded_file((bot, owner_chat), path, caption if i == 0 else None, instagram=service == "Instagram")
-                    finally:
-                        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
-                record_service(service, True)
+        try:
+            files, meta = await download_media(match.group(0))
+            prefix = t("media_from_contact", lang).format(name=m.from_user.full_name)
+            caption = build_meta_caption(meta, lang, prefix=prefix)
+            for i, path in enumerate(files):
+                try:
+                    await send_downloaded_file((bot, owner_chat), path, caption if i == 0 else None, instagram=service == "Instagram")
+                finally:
+                    shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+            record_service(service, True)
             if service == "YouTube":
-                record_feature_usage("youtube_video")
+                record_feature_usage("youtube_video", m.from_user.id)
             elif service == "Instagram":
-                record_feature_usage("instagram_video")
-                if OWNER_ID is None or m.from_user.id != OWNER_ID:
-                    record_user_download(m.from_user.id, service=service)
+                record_feature_usage("instagram_video", m.from_user.id)
+            if OWNER_ID is None or m.from_user.id != OWNER_ID:
+                record_user_download(m.from_user.id, service=service)
+            if service != "YouTube":
                 key = secrets.token_urlsafe(5).replace("-", "").replace("_", "")[:8]
-                PENDING_DOWNLOADS[key] = {"url": match.group(0), "user_id": m.from_user.id,
-                                          "allowed_user_id": owner_id, "service": service,
-                                          "stats_user_id": m.from_user.id}
+                PENDING_DOWNLOADS[key] = {
+                    "url": match.group(0), "user_id": m.from_user.id,
+                    "allowed_user_id": owner_id, "service": service,
+                    "stats_user_id": m.from_user.id,
+                }
                 await bot.send_message(owner_chat, "Нужно ещё аудио в MP3?", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                     [InlineKeyboardButton(text="🎵 Да, отправить аудио", callback_data=f"dlq:{key}:a:0"),
                      InlineKeyboardButton(text="Нет, спасибо", callback_data=f"dlskip:{key}")]
                 ]))
-            except Exception as e:
-                record_service(service, False)
-                record_error("business_download:" + service, e)
-                await bot.send_message(owner_chat, t("insta_failed", lang).format(error=clean_error(e)))
-                return
-            return
-
-        try:
-            files, meta = await download_media(match.group(0))
-            record_service(service, True)
-            if service == "YouTube":
-                record_feature_usage("youtube_video")
-            elif service == "Instagram":
-                record_feature_usage("instagram_video")
         except Exception as e:
             record_service(service, False)
             record_error("business_download:" + service, e)
             await bot.send_message(owner_chat, t("insta_failed", lang).format(error=clean_error(e)))
             return
-        prefix = t("media_from_contact", lang).format(name=m.from_user.full_name)
-        caption = build_meta_caption(meta, lang, prefix=prefix)
-        for i, path in enumerate(files):
-            try:
-                await send_downloaded_file((bot, owner_chat), path, caption if i == 0 else None)
-            finally:
-                shutil.rmtree(os.path.dirname(path), ignore_errors=True)
-        if OWNER_ID is None or m.from_user.id != OWNER_ID:
-            record_user_download(m.from_user.id, service=service)
 
 
 @dp.edited_business_message()
