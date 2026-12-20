@@ -2486,88 +2486,59 @@ MEDIA_LOAD_TEST_LOCK = asyncio.Lock()
 
 @dp.message(Command("medialoadtest"))
 async def run_owner_media_download_test(m: Message):
-    """Проверяет скачивание предоставленных YouTube и Instagram ссылок без отправки файлов."""
+    """Безопасный одиночный тест YouTube: 360p, ограниченное время, без отправки файла."""
     if not m.from_user or not is_owner(m.from_user.id):
         return await m.answer("⛔ Тест скачивания доступен только владельцу.")
     if m.chat.type != "private":
         return await m.answer("Открой личный чат с ботом и запусти /medialoadtest там.")
     if MEDIA_LOAD_TEST_LOCK.locked():
         return await m.answer("⏳ Тест скачивания уже выполняется.")
-    test_urls = [
-        ("YouTube", "https://youtu.be/qTwWtim9RiM"),
-        ("Instagram Reel", "https://www.instagram.com/reel/DhIRsJ5oFZb/?gwpx=MXRtNWN3NTZxb21iaA=="),
-    ]
+
+    url = "https://youtu.be/qTwWtim9RiM"
     async with MEDIA_LOAD_TEST_LOCK:
         status = await m.answer(
-            "🧪 <b>Тест скачивания медиа</b>\n"
-            "Проверяю 2 источника: YouTube и Instagram Reel.\n"
-            "Для каждого этапы: 1 и 3 одновременных скачивания. "
-            "Файлы не отправляются в чат и удаляются после замера.",
+            "🧪 <b>Безопасный тест YouTube</b>\n"
+            "Одна загрузка, качество не выше 360p.\n"
+            "Лимит ожидания: 180 секунд. Файл не отправляется в чат.",
             parse_mode="HTML",
         )
-        all_results = []
-        async def one_download(url):
-            started = time.perf_counter()
-            files = []
-            try:
-                files, meta = await download_media(url)
-                size = sum(os.path.getsize(path) for path in files if os.path.isfile(path))
-                return {
-                    "ok": True,
-                    "seconds": time.perf_counter() - started,
-                    "bytes": size,
-                    "files": len(files),
-                }
-            except Exception as exc:
-                return {
-                    "ok": False,
-                    "seconds": time.perf_counter() - started,
-                    "error": clean_error(exc),
-                }
-            finally:
-                for path in files:
-                    shutil.rmtree(os.path.dirname(path), ignore_errors=True)
-
+        files = []
+        started = time.perf_counter()
         try:
-            for label, url in test_urls:
-                for concurrency in (1, 3):
-                    await status.edit_text(
-                        "🧪 <b>Тест скачивания медиа</b>\n"
-                        f"Источник: <b>{html.escape(label)}</b>\n"
-                        f"Этап: <b>{concurrency}</b> одновременных загрузок…",
-                        parse_mode="HTML",
-                    )
-                    started = time.perf_counter()
-                    batch = await asyncio.gather(
-                        *(one_download(url) for _ in range(concurrency))
-                    )
-                    elapsed = time.perf_counter() - started
-                    success = sum(1 for item in batch if item["ok"])
-                    total_bytes = sum(item.get("bytes", 0) for item in batch)
-                    all_results.append((label, concurrency, success, len(batch), elapsed, total_bytes, batch))
-                    if success != len(batch):
-                        break
-            lines = ["🧪 <b>Результат теста скачивания</b>"]
-            for label, concurrency, success, total, elapsed, total_bytes, batch in all_results:
-                lines.append(
-                    f"\n<b>{html.escape(label)} — {concurrency} параллельно:</b> "
-                    f"{success}/{total} успешно, {elapsed:.2f} с, "
-                    f"{total_bytes / (1024 * 1024):.1f} МБ суммарно"
-                )
-                for item in batch:
-                    if not item["ok"]:
-                        lines.append("Ошибка: " + html.escape(item["error"]))
-            lines.append(
-                "\nФайлы после каждого этапа удалены. Проверялось скачивание; "
-                "отправка файлов через Telegram отдельно не тестировалась."
+            files, meta = await asyncio.wait_for(
+                download_media(url, quality_height=360),
+                timeout=180,
             )
-            await status.edit_text("\n".join(lines), parse_mode="HTML")
-        except Exception as exc:
-            logging.exception("Media download load test failed")
+            elapsed = time.perf_counter() - started
+            total_bytes = sum(
+                os.path.getsize(path) for path in files if os.path.isfile(path)
+            )
+            report = (
+                "✅ <b>Тест YouTube завершён</b>\n"
+                "Параллельность: <b>1</b>\n"
+                "Максимальное качество: <b>360p</b>\n"
+                f"Время: <b>{elapsed:.1f} с</b>\n"
+                f"Размер: <b>{total_bytes / (1024 * 1024):.1f} МБ</b>\n"
+                f"Файлов: <b>{len(files)}</b>\n"
+                "Файл удалён после проверки; отправка через Telegram не тестировалась."
+            )
+            await status.edit_text(report, parse_mode="HTML")
+        except asyncio.TimeoutError:
             await status.edit_text(
-                "❌ Тест остановлен: " + html.escape(clean_error(exc)),
+                "⏱ <b>Тест остановлен по лимиту 180 секунд.</b>\n"
+                "Загрузка не завершилась вовремя. Повторно запускать её автоматически не буду.",
                 parse_mode="HTML",
             )
+        except Exception as exc:
+            logging.exception("Safe media download test failed")
+            await status.edit_text(
+                "❌ <b>Тест YouTube не пройден</b>\n"
+                + html.escape(clean_error(exc)),
+                parse_mode="HTML",
+            )
+        finally:
+            for path in files:
+                shutil.rmtree(os.path.dirname(path), ignore_errors=True)
 
 
 @dp.message(Command("featurestats"))
