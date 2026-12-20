@@ -2486,35 +2486,43 @@ MEDIA_LOAD_TEST_LOCK = asyncio.Lock()
 
 @dp.message(Command("medialoadtest"))
 async def run_owner_media_download_test(m: Message):
-    """Безопасный тест двух одновременных загрузок YouTube: 360p, timeout 180s."""
+    """Owner-only bounded concurrency test: /medialoadtest 2|5|10, 360p."""
     if not m.from_user or not is_owner(m.from_user.id):
         return await m.answer("⛔ Тест скачивания доступен только владельцу.")
     if m.chat.type != "private":
         return await m.answer("Открой личный чат с ботом и запусти /medialoadtest там.")
+
+    parts = (m.text or "").split()
+    try:
+        concurrency = int(parts[1]) if len(parts) > 1 else 2
+    except ValueError:
+        concurrency = 0
+    if concurrency not in (2, 5, 10):
+        return await m.answer("Укажи число 2, 5 или 10: /medialoadtest 5")
     if MEDIA_LOAD_TEST_LOCK.locked():
         return await m.answer("⏳ Тест скачивания уже выполняется.")
 
     url = "https://youtu.be/qTwWtim9RiM"
+    timeout_seconds = 240
     async with MEDIA_LOAD_TEST_LOCK:
         status = await m.answer(
-            "🧪 <b>Тест YouTube: 2 одновременные загрузки</b>\n"
-            "Качество не выше 360p. Лимит: 180 секунд.\n"
+            f"🧪 <b>Тест YouTube: {concurrency} одновременных загрузок</b>\n"
+            "Качество не выше 360p. Лимит: 240 секунд.\n"
             "Файлы не отправляются в чат.",
             parse_mode="HTML",
         )
         tasks = [
             asyncio.create_task(download_media(url, quality_height=360))
-            for _ in range(2)
+            for _ in range(concurrency)
         ]
         results = []
         started = time.perf_counter()
         try:
             results = await asyncio.wait_for(
                 asyncio.gather(*tasks, return_exceptions=True),
-                timeout=180,
+                timeout=timeout_seconds,
             )
             elapsed = time.perf_counter() - started
-            all_files = []
             successes = 0
             errors = []
             total_bytes = 0
@@ -2522,19 +2530,18 @@ async def run_owner_media_download_test(m: Message):
                 if isinstance(result, BaseException):
                     errors.append(f"Загрузка {index}: {clean_error(result)}")
                     continue
-                files, meta = result
+                files, _meta = result
                 successes += 1
-                all_files.extend(files)
                 total_bytes += sum(
                     os.path.getsize(path)
                     for path in files if os.path.isfile(path)
                 )
             report = (
-                ("✅" if successes == 2 else "⚠️")
+                ("✅" if successes == concurrency else "⚠️")
                 + " <b>Тест YouTube завершён</b>\n"
-                "Одновременных загрузок: <b>2</b>\n"
+                f"Одновременных загрузок: <b>{concurrency}</b>\n"
                 "Максимальное качество: <b>360p</b>\n"
-                f"Успешно: <b>{successes}/2</b>\n"
+                f"Успешно: <b>{successes}/{concurrency}</b>\n"
                 f"Общий размер: <b>{total_bytes / (1024 * 1024):.1f} МБ</b>\n"
                 f"Общее время: <b>{elapsed:.1f} с</b>\n"
                 f"Средний размер на загрузку: <b>{(total_bytes / max(successes, 1)) / (1024 * 1024):.1f} МБ</b>\n"
@@ -2548,12 +2555,12 @@ async def run_owner_media_download_test(m: Message):
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             await status.edit_text(
-                "⏱ <b>Тест остановлен по лимиту 180 секунд.</b>\n"
-                "Загрузки не завершились вовремя. Повторный запуск автоматически не выполняется.",
+                f"⏱ <b>Тест остановлен по лимиту {timeout_seconds} секунд.</b>\n"
+                "Загрузки не завершились вовремя. Не запускай тест повторно, пока не проверим состояние сервера.",
                 parse_mode="HTML",
             )
         except Exception as exc:
-            logging.exception("Two-way media download test failed")
+            logging.exception("Media download concurrency test failed")
             await status.edit_text(
                 "❌ <b>Тест YouTube не пройден</b>\n" + html.escape(clean_error(exc)),
                 parse_mode="HTML",
