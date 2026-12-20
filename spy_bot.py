@@ -475,7 +475,13 @@ dp = Dispatcher()
 # Railway Volume: use persistent /data when mounted; local fallback otherwise.
 DB_DIR = "/data" if os.path.isdir("/data") and os.access("/data", os.W_OK) else os.getcwd()
 DB_PATH = os.path.join(DB_DIR, "messages.db")
-db = sqlite3.connect(DB_PATH)
+db = sqlite3.connect(DB_PATH, timeout=5.0)
+# Better SQLite responsiveness under concurrent bot handlers and durable WAL writes.
+db.execute("PRAGMA journal_mode=WAL")
+db.execute("PRAGMA synchronous=NORMAL")
+db.execute("PRAGMA busy_timeout=5000")
+db.execute("PRAGMA temp_store=MEMORY")
+db.execute("PRAGMA cache_size=-16000")
 db.execute(
     """CREATE TABLE IF NOT EXISTS msgs (
         conn_id TEXT, chat_id INTEGER, msg_id INTEGER,
@@ -614,6 +620,15 @@ db.execute("""CREATE TABLE IF NOT EXISTS download_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, service TEXT,
     created_at INTEGER NOT NULL, success INTEGER NOT NULL DEFAULT 1
 )""")
+# Index frequently filtered/sorted history and message tables.
+db.execute("CREATE INDEX IF NOT EXISTS idx_msgs_created_at ON msgs(created_at)")
+db.execute("CREATE INDEX IF NOT EXISTS idx_msgs_sender_id ON msgs(sender_id)")
+db.execute("CREATE INDEX IF NOT EXISTS idx_msgs_chat_created ON msgs(chat_id, created_at)")
+db.execute("CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts)")
+db.execute("CREATE INDEX IF NOT EXISTS idx_events_conn_chat_ts ON events(conn_id, chat_id, ts)")
+db.execute("CREATE INDEX IF NOT EXISTS idx_download_history_user_time ON download_history(user_id, created_at)")
+db.execute("CREATE INDEX IF NOT EXISTS idx_user_profiles_active ON user_profiles(last_active_at)")
+db.execute("CREATE INDEX IF NOT EXISTS idx_business_contacts_last_seen ON business_contacts(last_seen_at)")
 db.execute("""CREATE TABLE IF NOT EXISTS feature_usage (
     feature TEXT PRIMARY KEY, uses INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
