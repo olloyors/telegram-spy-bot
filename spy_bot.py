@@ -2812,9 +2812,7 @@ async def on_social_link(m: Message):
                 finally:
                     shutil.rmtree(os.path.dirname(path), ignore_errors=True)
             record_service(service, True)
-            if service == "YouTube":
-                record_feature_usage("youtube_video", m.from_user.id)
-            elif service == "Instagram":
+            if service == "Instagram":
                 record_feature_usage("instagram_video", m.from_user.id)
             if OWNER_ID is None or m.from_user.id != OWNER_ID:
                 record_user_download(m.from_user.id, service=service)
@@ -2850,6 +2848,8 @@ async def on_social_link(m: Message):
             await send_downloaded_file(m, path, cap, instagram=bool(INSTAGRAM_RE.search(url)))
         finally:
             shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+    if service == "YouTube":
+        record_feature_usage("youtube_video", m.from_user.id)
     if OWNER_ID is None or m.from_user.id != OWNER_ID:
         record_user_download(m.from_user.id, service=service)
     await status.delete()
