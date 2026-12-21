@@ -1143,11 +1143,6 @@ TEXTS = {
         "uz": "✅ Bot hisobingizga ulandi.",
         "en": "✅ The bot is connected to your account.",
     },
-    "reply_media": {
-        "ru": "⏳ Медиа из сообщения, на которое вы ответили",
-        "uz": "⏳ Javob bergan xabaringizdagi media",
-        "en": "⏳ Media from the message you replied to",
-    },
     "media_from": {
         "ru": "📥 Медиа от {name}",
         "uz": "📥 {name} dan media",
@@ -3589,15 +3584,7 @@ async def on_message(m: Message):
         return
 
     if m.from_user.id == owner_id:
-        # Владелец ответил на сообщение (в т.ч. с таймером) —
-        # забираем медиа из reply_to_message и присылаем в чат с ботом
-        r = m.reply_to_message
-        if r:
-            rtype, rfile = extract_media(r)
-            if rtype:
-                lang = get_lang(owner_chat)
-                await send_media(owner_chat, rtype, rfile, t("reply_media", lang))
-        return  # остальные сообщения владельца не отслеживаем
+        return  # сообщения владельца не обрабатываем
 
     # Собеседник Telegram Business — отдельный контакт, не пользователь бота.
     register_business_contact(m.from_user)
