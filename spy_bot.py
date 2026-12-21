@@ -206,6 +206,19 @@ DIRECT_AUDIO_RE = re.compile(
 # Собственный лимит размера скачивания отключён.
 YOUTUBE_FORMAT = "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
 PENDING_DOWNLOADS = {}  # временные запросы выбора качества в личном чате
+PENDING_DOWNLOAD_TTL_SECONDS = _positive_env_int("PENDING_DOWNLOAD_TTL_SECONDS", 900)
+
+
+def _prune_pending_downloads() -> None:
+    now = time.monotonic()
+    expired = [
+        key for key, item in PENDING_DOWNLOADS.items()
+        if now - item.get("created_at", 0) > PENDING_DOWNLOAD_TTL_SECONDS
+    ]
+    for key in expired:
+        PENDING_DOWNLOADS.pop(key, None)
+
+
 PENDING_DB_IMPORTS = set()  # владельцы, ожидающие загрузку резервной SQLite-базы
 
 
@@ -335,16 +348,7 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
                         break
         raise last_error
 
-    global ACTIVE_DOWNLOADS
-    ACTIVE_DOWNLOADS += 1
-    try:
-        files, meta = await loop.run_in_executor(None, _run)
-        return files, meta
-    except Exception:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
-    finally:
-        ACTIVE_DOWNLOADS = max(0, ACTIVE_DOWNLOADS - 1)
+    return await _run_limited_download(VIDEO_DOWNLOAD_SEMAPHORE, _run, tmp_dir)
 
 
 async def available_youtube_qualities(url: str) -> list[int]:
@@ -444,18 +448,51 @@ async def download_audio(query_or_url: str) -> tuple[str, dict]:
                     logging.warning("Audio attempt %s/3 failed: %s", attempt, clean_error(exc))
         raise last_error
 
-    global ACTIVE_DOWNLOADS
-    ACTIVE_DOWNLOADS += 1
-    try:
-        return await loop.run_in_executor(None, _run)
-    except Exception:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
-    finally:
-        ACTIVE_DOWNLOADS = max(0, ACTIVE_DOWNLOADS - 1)
+    return await _run_limited_download(AUDIO_DOWNLOAD_SEMAPHORE, _run, tmp_dir)
 
 
 ACTIVE_DOWNLOADS = 0
+
+def _positive_env_int(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.getenv(name, str(default))))
+    except (TypeError, ValueError):
+        logging.warning("Invalid %s value; using default %s", name, default)
+        return default
+
+
+VIDEO_DOWNLOAD_SEMAPHORE = asyncio.Semaphore(
+    _positive_env_int("MAX_CONCURRENT_VIDEO_DOWNLOADS", 5)
+)
+AUDIO_DOWNLOAD_SEMAPHORE = asyncio.Semaphore(
+    _positive_env_int("MAX_CONCURRENT_AUDIO_DOWNLOADS", 2)
+)
+
+
+async def _run_limited_download(semaphore, worker, tmp_dir):
+    """Ограничивает загрузки и не освобождает слот до завершения потока yt-dlp."""
+    global ACTIVE_DOWNLOADS
+    async with semaphore:
+        ACTIVE_DOWNLOADS += 1
+        future = asyncio.get_running_loop().run_in_executor(None, worker)
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            # Поток yt-dlp нельзя безопасно остановить отменой coroutine.
+            # Дожидаемся его завершения, прежде чем удалять временные файлы и слот.
+            try:
+                await asyncio.shield(future)
+            except BaseException:
+                pass
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+        finally:
+            ACTIVE_DOWNLOADS = max(0, ACTIVE_DOWNLOADS - 1)
+
+
 STARTED_AT = time.monotonic()
 ALERT_COOLDOWN = {}
 
@@ -3038,6 +3075,7 @@ async def on_mp3(m: Message):
 
 @dp.callback_query(F.data.startswith("dlskip:"))
 async def on_download_skip(c: CallbackQuery):
+    _prune_pending_downloads()
     key = c.data.split(":", 1)[1]
     item = PENDING_DOWNLOADS.get(key)
     allowed_user_id = item.get("allowed_user_id", item.get("user_id")) if item else None
@@ -3050,6 +3088,7 @@ async def on_download_skip(c: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("dlq:"))
 async def on_download_choice(c: CallbackQuery):
+    _prune_pending_downloads()
     parts = c.data.split(":")
     if len(parts) != 4:
         return await c.answer("Запрос устарел", show_alert=True)
@@ -3138,7 +3177,8 @@ async def on_social_link(m: Message):
                 heights = [h for h in heights if h <= cap]
             if heights:
                 key = secrets.token_urlsafe(5).replace("-", "").replace("_", "")[:8]
-                PENDING_DOWNLOADS[key] = {"url": url, "user_id": m.from_user.id, "stats_user_id": m.from_user.id}
+                _prune_pending_downloads()
+                PENDING_DOWNLOADS[key] = {"created_at": time.monotonic(),"url": url, "user_id": m.from_user.id, "stats_user_id": m.from_user.id}
                 # Ограничиваем число незавершённых запросов в памяти.
                 while len(PENDING_DOWNLOADS) > 500:
                     PENDING_DOWNLOADS.pop(next(iter(PENDING_DOWNLOADS)))
@@ -3165,7 +3205,8 @@ async def on_social_link(m: Message):
             if OWNER_ID is None or m.from_user.id != OWNER_ID:
                 record_user_download(m.from_user.id, service=service)
             key = secrets.token_urlsafe(5).replace("-", "").replace("_", "")[:8]
-            PENDING_DOWNLOADS[key] = {"url": url, "user_id": m.from_user.id,
+            _prune_pending_downloads()
+                PENDING_DOWNLOADS[key] = {"created_at": time.monotonic(),"url": url, "user_id": m.from_user.id,
                                       "allowed_user_id": m.from_user.id,
                                       "service": service, "stats_user_id": m.from_user.id}
             await m.answer("Нужно ещё аудио в MP3?", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
@@ -3234,11 +3275,7 @@ async def download_audio_native(url: str) -> tuple[str, dict]:
                 "author": info.get("uploader") or info.get("artist") or info.get("channel") or "",
             }
 
-    try:
-        return await loop.run_in_executor(None, _run)
-    except Exception:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
+    return await _run_limited_download(AUDIO_DOWNLOAD_SEMAPHORE, _run, tmp_dir)
 
 
 MUSIC_SEARCH_CACHE = {}
@@ -3643,7 +3680,8 @@ async def on_message(m: Message):
                 record_user_download(m.from_user.id, service=service)
             if service != "YouTube":
                 key = secrets.token_urlsafe(5).replace("-", "").replace("_", "")[:8]
-                PENDING_DOWNLOADS[key] = {
+                _prune_pending_downloads()
+                PENDING_DOWNLOADS[key] = {"created_at": time.monotonic(),
                     "url": match.group(0), "user_id": m.from_user.id,
                     "allowed_user_id": owner_id, "service": service,
                     "stats_user_id": m.from_user.id,
