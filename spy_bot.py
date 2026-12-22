@@ -2146,11 +2146,16 @@ async def _make_photo_pdf(messages: list[Message], chat_id: int):
             for index, message in enumerate(messages, start=1):
                 if not message.photo:
                     continue
-                image_path = os.path.join(temp_dir, f"photo_{index}.jpg")
-                await bot.download(message.photo[-1], destination=image_path)
-                with Image.open(image_path) as source:
-                    page = ImageOps.exif_transpose(source).convert("RGB")
-                    pages.append(page.copy())
+                source_path = os.path.join(temp_dir, f"source_{index}")
+                jpg_path = os.path.join(temp_dir, f"photo_{index}.jpg")
+                await bot.download(message.photo[-1], destination=source_path)
+                # Нормализуем любое поддерживаемое изображение в настоящий JPEG.
+                with Image.open(source_path) as source:
+                    jpg_image = ImageOps.exif_transpose(source).convert("RGB")
+                    jpg_image.save(jpg_path, format="JPEG", quality=95, optimize=True)
+                    jpg_image.close()
+                with Image.open(jpg_path) as converted:
+                    pages.append(converted.convert("RGB").copy())
             if not pages:
                 raise ValueError("В сообщении нет фотографий.")
             pdf_path = os.path.join(temp_dir, "photos.pdf")
