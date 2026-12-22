@@ -503,6 +503,11 @@ db.execute(
 db.execute(
     "CREATE TABLE IF NOT EXISTS users (chat_id INTEGER PRIMARY KEY, lang TEXT)"
 )
+db.execute("""CREATE TABLE IF NOT EXISTS user_consents (
+    user_id INTEGER PRIMARY KEY, language TEXT NOT NULL,
+    accepted_version TEXT NOT NULL, accepted_at INTEGER NOT NULL
+)""")
+db.commit()
 db.execute(
     """CREATE TABLE IF NOT EXISTS events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1083,11 +1088,22 @@ LANG_KEYBOARD = InlineKeyboardMarkup(
     ]]
 )
 
+TERMS_VERSION = "2026-12-22"
+TERMS_KEYBOARD = InlineKeyboardMarkup(inline_keyboard=[[
+    InlineKeyboardButton(text="✅ Принимаю" , callback_data="terms:accept"),
+    InlineKeyboardButton(text="❌ Не принимаю", callback_data="terms:decline"),
+]])
+
 TEXTS = {
     "choose_lang": {
         "ru": "Выберите язык:",
         "uz": "Tilni tanlang:",
         "en": "Choose your language:",
+    },
+    "consent_required": {
+        "ru": "Сначала выберите язык и примите пользовательское соглашение через /start.",
+        "uz": "Avval tilni tanlang va /start orqali foydalanuvchi kelishuvini qabul qiling.",
+        "en": "Please choose a language and accept the Terms first using /start.",
     },
     "welcome": {
         "ru": (
@@ -1450,10 +1466,102 @@ def who_fields(name: str, username: str | None, user_id: int | None) -> str:
     return f"{safe_name}{uname}{uid}"
 
 
+def consent_is_current(user_id: int) -> bool:
+    row = db.execute(
+        "SELECT accepted_version FROM user_consents WHERE user_id=?", (user_id,)
+    ).fetchone()
+    return bool(row and row[0] == TERMS_VERSION)
+
+
+def terms_text(lang: str) -> str:
+    texts = {
+        "ru": (
+            "📄 <b>Пользовательское соглашение</b> (версия 2026-12-22)\\n\\n"
+            "1. <b>Назначение.</b> Бот предоставляет инструменты поиска музыки, загрузки и обработки медиа, а также функции Telegram Business. Доступность функций может меняться.\\n\\n"
+            "2. <b>Законное использование.</b> Используйте Бот только законно. Вы обязаны соблюдать авторские и смежные права, правила платформ и права других лиц. Загружайте и распространяйте только те материалы, на которые у вас есть права или разрешение.\\n\\n"
+            "3. <b>Ответственность пользователя.</b> Вы самостоятельно отвечаете за запросы, загружаемые материалы, их хранение и дальнейшее использование. Запрещены мошенничество, спам, вредоносные действия, вмешательство в работу Бота и нарушение прав третьих лиц.\\n\\n"
+            "4. <b>Telegram Business и конфиденциальность.</b> Функции сохранения, анализа, уведомлений об изменении или удалении сообщений применяйте только при наличии законных оснований и необходимых уведомлений/согласий. Не используйте их для незаконного наблюдения или распространения чужой переписки.\\n\\n"
+            "5. <b>Данные.</b> Для работы могут обрабатываться Telegram ID, имя и username, выбранный язык, сведения о согласии, технические журналы, история запросов и использования функций, а также данные и файлы, необходимые для выполнения запроса. Данные используются для предоставления и защиты сервиса, поддержки и устранения ошибок. Сроки хранения и обращения по вопросам данных должны быть указаны в отдельной Политике конфиденциальности.\\n\\n"
+            "6. <b>Сторонние сервисы.</b> Бот может обращаться к сторонним платформам. Их доступность, правила и контент контролируются соответствующими владельцами. Вы обязаны соблюдать правила этих платформ.\\n\\n"
+            "7. <b>Доступность и ответственность.</b> Бот предоставляется «как есть». Возможны сбои, ограничения и изменения функций. В пределах, допускаемых законом, администрация не отвечает за действия пользователя, сторонние платформы и недоступность внешнего контента. Это не ограничивает права потребителей, которые нельзя исключить законом.\\n\\n"
+            "8. <b>Ограничение доступа и изменения.</b> При нарушении условий или для защиты сервиса доступ может быть ограничен. При существенном обновлении соглашения может потребоваться повторное принятие новой версии.\\n\\n"
+            "Нажимая «Принимаю», вы подтверждаете, что ознакомились с условиями и соглашаетесь с ними. Если не согласны — нажмите «Не принимаю» и не используйте Бот.\\n\\n"
+            "Контакт администрации: укажите действующий контакт владельца Бота."
+        ),
+        "uz": (
+            "📄 <b>Foydalanuvchi kelishuvi</b> (versiya 2026-12-22)\\n\\n"
+            "1. <b>Xizmat.</b> Bot musiqa qidirish, media yuklab olish va qayta ishlash hamda Telegram Business funksiyalarini taqdim etadi. Funksiyalar o‘zgarishi mumkin.\\n\\n"
+            "2. <b>Qonuniy foydalanish.</b> Botdan faqat qonuniy maqsadlarda foydalaning. Mualliflik huquqi, platformalar qoidalari va boshqa shaxslarning huquqlariga rioya qiling. Faqat foydalanish huquqingiz yoki ruxsatingiz bo‘lgan materiallarni yuklang va tarqating.\\n\\n"
+            "3. <b>Foydalanuvchi javobgarligi.</b> So‘rovlaringiz, yuklangan materiallar, ularni saqlash va keyinchalik ishlatish uchun o‘zingiz javobgarsiz. Firibgarlik, spam, zararli harakatlar, Bot ishiga xalaqit berish va boshqalarning huquqlarini buzish taqiqlanadi.\\n\\n"
+            "4. <b>Telegram Business va maxfiylik.</b> Xabarlarni saqlash, tahlil qilish, tahrirlash yoki o‘chirish haqida bildirish funksiyalaridan faqat qonuniy asos va zarur xabardor qilish/rozilik mavjud bo‘lganda foydalaning. Ularni noqonuniy kuzatuv yoki yozishmalarni tarqatish uchun ishlatmang.\\n\\n"
+            "5. <b>Ma’lumotlar.</b> Bot ishlashi uchun Telegram ID, ism, username, til, rozilik haqidagi ma’lumot, texnik jurnallar, so‘rovlar va funksiyalardan foydalanish tarixi hamda so‘rovni bajarish uchun zarur ma’lumotlar qayta ishlanishi mumkin. Ular xizmatni ko‘rsatish, himoyalash, qo‘llab-quvvatlash va xatolarni tuzatish uchun ishlatiladi. Saqlash muddatlari va ma’lumotlar bo‘yicha murojaat tartibi alohida Maxfiylik siyosatida ko‘rsatilishi kerak.\\n\\n"
+            "6. <b>Uchinchi tomon xizmatlari.</b> Bot tashqi platformalardan foydalanishi mumkin. Ularning ishlashi, qoidalari va kontenti tegishli egalari tomonidan boshqariladi.\\n\\n"
+            "7. <b>Xizmat va javobgarlik.</b> Bot «qanday bo‘lsa, shunday» taqdim etiladi. Uzilishlar, cheklovlar va funksiyalar o‘zgarishi mumkin. Qonun ruxsat bergan doirada, administrator foydalanuvchi harakatlari yoki tashqi platformalar uchun javobgar emas. Qonun bilan kafolatlangan iste’molchi huquqlari cheklanmaydi.\\n\\n"
+            "8. <b>Kirishni cheklash va o‘zgarishlar.</b> Qoidalar buzilganda yoki xizmat xavfsizligi uchun kirish cheklanishi mumkin. Muhim o‘zgarishlarda yangi versiyani qayta qabul qilish so‘ralishi mumkin.\\n\\n"
+            "«Qabul qilaman» tugmasini bosish orqali shartlarni o‘qiganingizni va roziligingizni tasdiqlaysiz. Rozi bo‘lmasangiz, «Qabul qilmayman» tugmasini bosing va Botdan foydalanmang.\\n\\n"
+            "Administrator bilan aloqa: Bot egasining amaldagi kontaktini kiriting."
+        ),
+        "en": (
+            "📄 <b>Terms of Use</b> (version 2026-12-22)\\n\\n"
+            "1. <b>Service.</b> The Bot provides music search, media downloading and processing, and Telegram Business features. Features may change.\\n\\n"
+            "2. <b>Lawful use.</b> Use the Bot only for lawful purposes. You must respect copyright and related rights, platform rules, and other people's rights. Download or distribute only material you are entitled or authorized to use.\\n\\n"
+            "3. <b>User responsibility.</b> You are responsible for your requests, uploaded materials, their storage, and subsequent use. Fraud, spam, harmful activity, interference with the Bot, and infringement of third-party rights are prohibited.\\n\\n"
+            "4. <b>Telegram Business and privacy.</b> Use message-saving, analysis, and edit/deletion notification features only where you have a lawful basis and have provided any required notices/obtained any required consent. Do not use them for unlawful surveillance or disclosure of private conversations.\\n\\n"
+            "5. <b>Data.</b> To operate the Bot, it may process your Telegram ID, name and username, selected language, consent record, technical logs, request and feature-use history, and data/files needed to fulfil a request. Data is used to provide and secure the service, support users, and fix errors. Retention periods and data-subject contact procedures must be set out in a separate Privacy Policy.\\n\\n"
+            "6. <b>Third-party services.</b> The Bot may interact with third-party platforms. Their availability, rules, and content are controlled by their respective providers. You must comply with those providers' terms.\\n\\n"
+            "7. <b>Availability and liability.</b> The Bot is provided 'as is'. Outages, restrictions, and feature changes may occur. To the extent permitted by law, the administrator is not responsible for user actions, third-party platforms, or unavailable external content. This does not exclude mandatory consumer rights.\\n\\n"
+            "8. <b>Suspension and updates.</b> Access may be restricted for violations or service protection. Material updates may require acceptance of a new version.\\n\\n"
+            "By pressing 'I Agree', you confirm that you have read and accept these Terms. If you disagree, press 'I Do Not Agree' and do not use the Bot.\\n\\n"
+            "Administrator contact: insert the Bot owner's current contact details."
+        ),
+    }
+    return texts.get(lang, texts["ru"])
+
+
+def terms_keyboard(lang: str) -> InlineKeyboardMarkup:
+    labels = {
+        "ru": ("✅ Принимаю", "❌ Не принимаю"),
+        "uz": ("✅ Qabul qilaman", "❌ Qabul qilmayman"),
+        "en": ("✅ I Agree", "❌ I Do Not Agree"),
+    }
+    accept, decline = labels.get(lang, labels["ru"])
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=accept, callback_data="terms:accept"),
+        InlineKeyboardButton(text=decline, callback_data="terms:decline"),
+    ]])
+
+
+class ConsentMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        user = getattr(event, "from_user", None)
+        if not user or is_owner(user.id) or consent_is_current(user.id):
+            return await handler(event, data)
+        if isinstance(event, Message):
+            if (event.text or "").split(maxsplit=1)[0].split("@")[0] == "/start" if event.text else False:
+                return await handler(event, data)
+            lang = get_lang(event.chat.id)
+            await event.answer(t("consent_required", lang))
+            return None
+        if isinstance(event, CallbackQuery):
+            allowed = (event.data or "").startswith("lang:") or (event.data or "").startswith("terms:")
+            if allowed:
+                return await handler(event, data)
+            await event.answer(t("consent_required", get_lang(event.message.chat.id) if event.message else "ru"), show_alert=True)
+            return None
+        return await handler(event, data)
+
+
+dp.message.middleware(ConsentMiddleware())
+dp.callback_query.middleware(ConsentMiddleware())
+
+
 @dp.message(CommandStart())
 async def on_start(m: Message):
     register_user(m.from_user)
     lang = get_lang(m.chat.id)
+    if consent_is_current(m.from_user.id):
+        me = await bot.get_me()
+        return await m.answer(t("welcome", lang).format(username=me.username))
     await m.answer(t("choose_lang", lang), reply_markup=LANG_KEYBOARD)
 
 
@@ -2051,6 +2159,12 @@ async def storage_cleanup(c: CallbackQuery):
     await c.answer()
 
 
+@dp.message(Command("terms"))
+async def on_terms_command(m: Message):
+    lang = get_lang(m.chat.id)
+    await m.answer(terms_text(lang), parse_mode="HTML", reply_markup=terms_keyboard(lang))
+
+
 @dp.message(Command("help"))
 async def on_help(m: Message):
     lang = get_lang(m.chat.id)
@@ -2061,11 +2175,39 @@ async def on_help(m: Message):
 @dp.callback_query(F.data.startswith("lang:"))
 async def on_lang_chosen(c: CallbackQuery):
     lang = c.data.split(":", 1)[1]
+    if lang not in LANG_NAMES:
+        return await c.answer("Unknown language", show_alert=True)
     set_lang(c.message.chat.id, lang)
-    me = await bot.get_me()
     await c.message.edit_text(t("lang_set", lang))
-    await c.message.answer(t("welcome", lang).format(username=me.username))
+    await c.message.answer(terms_text(lang), parse_mode="HTML", reply_markup=terms_keyboard(lang))
     await c.answer()
+
+
+@dp.callback_query(F.data.startswith("terms:"))
+async def on_terms_action(c: CallbackQuery):
+    action = c.data.split(":", 1)[1]
+    lang = get_lang(c.message.chat.id)
+    if action == "accept":
+        db.execute(
+            "INSERT OR REPLACE INTO user_consents(user_id, language, accepted_version, accepted_at) VALUES (?,?,?,?)",
+            (c.from_user.id, lang, TERMS_VERSION, int(time.time())),
+        )
+        db.commit()
+        me = await bot.get_me()
+        await c.message.edit_text(
+            "✅ " + {"ru": "Соглашение принято.", "uz": "Kelishuv qabul qilindi.", "en": "Terms accepted."}.get(lang, "Соглашение принято.")
+        )
+        await c.message.answer(t("welcome", lang).format(username=me.username))
+        await c.answer()
+    elif action == "decline":
+        await c.message.edit_text(
+            {"ru": "Вы отказались от соглашения. Доступ к функциям Бота закрыт. Чтобы вернуться, отправьте /start.",
+             "uz": "Siz kelishuvni rad etdingiz. Bot funksiyalariga kirish yopildi. Qayta boshlash uchun /start yuboring.",
+             "en": "You declined the Terms. Bot features remain unavailable. Send /start to try again."}.get(lang, "Вы отказались от соглашения.")
+        )
+        await c.answer()
+    else:
+        await c.answer()
 
 
 def format_uptime(seconds: float) -> str:
