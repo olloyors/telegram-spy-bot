@@ -3579,7 +3579,7 @@ async def search_archive_audio(query: str) -> list[dict]:
                     if "creativecommons.org" not in license_url and "public domain" not in license_url:
                         return None
                     files = metadata.get("files") or []
-                    audio = next((f for f in files if str(f.get("name", "")).lower().endswith(".mp3") and f.get("source") != "original" or str(f.get("name", "")).lower().endswith(".mp3")), None)
+                    audio = next((f for f in files if str(f.get("name", "")).lower().endswith(".mp3")), None)
                     if not audio:
                         return None
                     filename = audio.get("name")
@@ -3687,6 +3687,45 @@ async def search_ccmixter_tracks(query: str) -> list[dict]:
     return unique[:10]
 
 
+async def search_openverse_audio(query: str) -> list[dict]:
+    """Ищет аудио в Openverse без ключа; оставляет CC0, CC BY и CC BY-SA."""
+    timeout = aiohttp.ClientTimeout(total=18, connect=8)
+    params = {
+        "q": query, "page_size": 10, "page": 1,
+        "license": "cc0,by,by-sa",
+    }
+    try:
+        async with aiohttp.ClientSession(
+            timeout=timeout,
+            headers={"User-Agent": "OlloyMusicBot/1.0 (open audio catalog search)"},
+        ) as session:
+            async with session.get("https://api.openverse.org/v1/audio/", params=params) as resp:
+                resp.raise_for_status()
+                payload = await resp.json()
+        results = []
+        for item in payload.get("results") or []:
+            audio_url = item.get("url")
+            if not audio_url or not str(audio_url).startswith("https://"):
+                continue
+            license_code = str(item.get("license") or "").lower()
+            if license_code not in {"cc0", "by", "by-sa"}:
+                continue
+            results.append({
+                "url": audio_url, "file_url": audio_url, "source": "Openverse",
+                "title": item.get("title") or query,
+                "author": item.get("creator") or "",
+                "duration": item.get("duration"),
+                "license": license_code,
+                "license_url": item.get("license_url") or "",
+                "attribution": item.get("attribution") or "",
+                "landing_url": item.get("foreign_landing_url") or "",
+            })
+        return results
+    except Exception as exc:
+        logging.info("Openverse audio search unavailable: %s", clean_error(exc))
+        return []
+
+
 async def search_music_candidates(query: str, page: int = 0) -> list[dict]:
     """Параллельно ищет в YouTube, SoundCloud, Audius и открытых аудиоархивах."""
     normalized = " ".join(query.casefold().split())
@@ -3727,16 +3766,17 @@ async def search_music_candidates(query: str, page: int = 0) -> list[dict]:
                 logging.info("%s search unavailable: %s", source, clean_error(exc))
             return results
 
-        soundcloud, youtube, audius, archive_audio, wikimedia, ccmixter = await asyncio.gather(
+        soundcloud, youtube, audius, archive_audio, wikimedia, ccmixter, openverse = await asyncio.gather(
             loop.run_in_executor(None, _search_source, "scsearch10:", "SoundCloud"),
             loop.run_in_executor(None, _search_source, "ytsearch10:", "YouTube"),
             search_audius_tracks(query),
             search_archive_audio(query),
             search_wikimedia_audio(query),
             search_ccmixter_tracks(query),
+            search_openverse_audio(query),
         )
         found, seen = [], set()
-        for item in audius + ccmixter + archive_audio + wikimedia + soundcloud + youtube:
+        for item in audius + openverse + ccmixter + archive_audio + wikimedia + soundcloud + youtube:
             if item["url"] not in seen:
                 seen.add(item["url"])
                 found.append(item)
