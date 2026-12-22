@@ -3474,10 +3474,84 @@ async def download_audio_native(url: str) -> tuple[str, dict]:
 MUSIC_SEARCH_CACHE = {}
 MUSIC_SEARCH_CACHE_TTL = 180
 MUSIC_SEARCH_CACHE_MAX = 100
+AUDIUS_API_BASE = "https://api.audius.co/v1"
+
+
+async def search_audius_tracks(query: str) -> list[dict]:
+    """Ищет только доступные для скачивания треки в официальном Audius API."""
+    params = {"query": query, "limit": 10, "only_downloadable": "true"}
+    timeout = aiohttp.ClientTimeout(total=15)
+    headers = {}
+    api_key = os.getenv("AUDIUS_API_KEY")
+    if api_key:
+        headers["x-api-key"] = api_key
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            async with session.get(f"{AUDIUS_API_BASE}/tracks/search", params=params) as resp:
+                resp.raise_for_status()
+                payload = await resp.json()
+        results = []
+        for track in payload.get("data") or []:
+            track_id = track.get("id")
+            if not track_id or track.get("is_downloadable") is False:
+                continue
+            user = track.get("user") or {}
+            results.append({
+                "url": track.get("permalink") or f"https://audius.co/{user.get('handle', 'track')}/{track_id}",
+                "track_id": str(track_id),
+                "source": "Audius",
+                "title": track.get("title") or query,
+                "author": user.get("name") or user.get("handle") or "",
+                "duration": track.get("duration"),
+            })
+        return results
+    except Exception as exc:
+        logging.info("Audius search unavailable: %s", clean_error(exc))
+        return []
+
+
+async def download_audius_track(track_id: str) -> tuple[str, dict]:
+    """Скачивает разрешённый к загрузке MP3 через официальный Audius download endpoint."""
+    tmp_dir = tempfile.mkdtemp(prefix="audius_")
+    path = os.path.join(tmp_dir, f"{track_id}.mp3")
+    timeout = aiohttp.ClientTimeout(total=180, connect=20)
+    headers = {}
+    api_key = os.getenv("AUDIUS_API_KEY")
+    if api_key:
+        headers["x-api-key"] = api_key
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            async with session.get(
+                f"{AUDIUS_API_BASE}/tracks/{track_id}/download",
+                allow_redirects=True,
+            ) as resp:
+                resp.raise_for_status()
+                content_type = resp.headers.get("Content-Type", "").lower()
+                if "json" in content_type:
+                    payload = await resp.json()
+                    data = payload.get("data")
+                    download_url = data.get("url") if isinstance(data, dict) else data
+                    if not download_url:
+                        raise ValueError("Audius не вернул ссылку на аудиофайл")
+                    async with session.get(download_url, allow_redirects=True) as audio:
+                        audio.raise_for_status()
+                        with open(path, "wb") as output:
+                            async for chunk in audio.content.iter_chunked(256 * 1024):
+                                output.write(chunk)
+                else:
+                    with open(path, "wb") as output:
+                        async for chunk in resp.content.iter_chunked(256 * 1024):
+                            output.write(chunk)
+        if not os.path.isfile(path) or os.path.getsize(path) < 1024:
+            raise ValueError("Audius вернул пустой или неполный аудиофайл")
+        return path, {"title": "", "author": ""}
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
 
 
 async def search_music_candidates(query: str, page: int = 0) -> list[dict]:
-    """Параллельно ищет в YouTube и SoundCloud; кэширует выдачу на 3 минуты."""
+    """Параллельно ищет в YouTube, SoundCloud и Audius; кэширует выдачу на 3 минуты."""
     normalized = " ".join(query.casefold().split())
     now = time.monotonic()
     cached = MUSIC_SEARCH_CACHE.get(normalized)
@@ -3516,12 +3590,13 @@ async def search_music_candidates(query: str, page: int = 0) -> list[dict]:
                 logging.info("%s search unavailable: %s", source, clean_error(exc))
             return results
 
-        soundcloud, youtube = await asyncio.gather(
+        soundcloud, youtube, audius = await asyncio.gather(
             loop.run_in_executor(None, _search_source, "scsearch10:", "SoundCloud"),
             loop.run_in_executor(None, _search_source, "ytsearch10:", "YouTube"),
+            search_audius_tracks(query),
         )
         found, seen = [], set()
-        for item in soundcloud + youtube:
+        for item in audius + soundcloud + youtube:
             if item["url"] not in seen:
                 seen.add(item["url"])
                 found.append(item)
@@ -3751,12 +3826,15 @@ async def music_search_callback(c: CallbackQuery):
             for attempt, candidate in enumerate(candidates, start=1):
                 item = candidate
                 try:
-                    try:
-                        path, meta = await download_audio(candidate["url"])
-                    except Exception as convert_error:
-                        if "ffmpeg" not in str(convert_error).lower():
-                            raise
-                        path, meta = await download_audio_native(candidate["url"])
+                    if candidate.get("source") == "Audius" and candidate.get("track_id"):
+                        path, meta = await download_audius_track(candidate["track_id"])
+                    else:
+                        try:
+                            path, meta = await download_audio(candidate["url"])
+                        except Exception as convert_error:
+                            if "ffmpeg" not in str(convert_error).lower():
+                                raise
+                            path, meta = await download_audio_native(candidate["url"])
                     break
                 except Exception as candidate_error:
                     last_error = candidate_error
