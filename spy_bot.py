@@ -46,6 +46,7 @@ import sqlite3
 import tempfile
 import io
 import time
+import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 import secrets
 
@@ -3639,6 +3640,53 @@ async def search_wikimedia_audio(query: str) -> list[dict]:
         return []
 
 
+async def search_ccmixter_tracks(query: str) -> list[dict]:
+    """Ищет композиции ccMixter через публичный RSS API; берёт только CC BY/SA и Public Domain."""
+    timeout = aiohttp.ClientTimeout(total=18)
+    results = []
+    headers = {"User-Agent": "TelegramMusicBot/1.0"}
+    for license_code in ("by", "sa", "pd"):
+        params = {
+            "f": "rss", "search": query, "search_type": "all",
+            "limit": 10, "lic": license_code,
+        }
+        try:
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                async with session.get("https://ccmixter.org/api/query", params=params) as resp:
+                    resp.raise_for_status()
+                    body = await resp.read()
+            root = ET.fromstring(body)
+            for entry in root.findall(".//item"):
+                title = (entry.findtext("title") or query).strip()
+                creator = ""
+                for child in list(entry):
+                    if child.tag.lower().endswith("creator"):
+                        creator = (child.text or "").strip()
+                enclosure = entry.find("enclosure")
+                audio_url = enclosure.get("url") if enclosure is not None else None
+                if not audio_url:
+                    for child in list(entry):
+                        if child.tag.lower().endswith("content") and child.get("url"):
+                            audio_url = child.get("url")
+                            break
+                if not audio_url or not audio_url.startswith("https://"):
+                    continue
+                if not re.search(r"\.(?:mp3|ogg|oga|wav|flac)(?:$|\?)", audio_url, re.I):
+                    continue
+                results.append({
+                    "url": audio_url, "file_url": audio_url, "source": "ccMixter",
+                    "title": title, "author": creator, "duration": None,
+                })
+        except Exception as exc:
+            logging.info("ccMixter search unavailable (%s): %s", license_code, clean_error(exc))
+    unique, seen = [], set()
+    for item in results:
+        if item["url"] not in seen:
+            seen.add(item["url"])
+            unique.append(item)
+    return unique[:10]
+
+
 async def search_music_candidates(query: str, page: int = 0) -> list[dict]:
     """Параллельно ищет в YouTube, SoundCloud, Audius и открытых аудиоархивах."""
     normalized = " ".join(query.casefold().split())
@@ -3679,15 +3727,16 @@ async def search_music_candidates(query: str, page: int = 0) -> list[dict]:
                 logging.info("%s search unavailable: %s", source, clean_error(exc))
             return results
 
-        soundcloud, youtube, audius, archive_audio, wikimedia = await asyncio.gather(
+        soundcloud, youtube, audius, archive_audio, wikimedia, ccmixter = await asyncio.gather(
             loop.run_in_executor(None, _search_source, "scsearch10:", "SoundCloud"),
             loop.run_in_executor(None, _search_source, "ytsearch10:", "YouTube"),
             search_audius_tracks(query),
             search_archive_audio(query),
             search_wikimedia_audio(query),
+            search_ccmixter_tracks(query),
         )
         found, seen = [], set()
-        for item in audius + archive_audio + wikimedia + soundcloud + youtube:
+        for item in audius + ccmixter + archive_audio + wikimedia + soundcloud + youtube:
             if item["url"] not in seen:
                 seen.add(item["url"])
                 found.append(item)
