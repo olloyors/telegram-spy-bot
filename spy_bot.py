@@ -4058,12 +4058,26 @@ async def music_search_callback(c: CallbackQuery):
                         async with aiohttp.ClientSession(timeout=timeout) as session:
                             async with session.get(candidate["file_url"]) as response:
                                 response.raise_for_status()
+                                content_length = response.headers.get("Content-Length")
+                                if content_length and int(content_length) > 49 * 1024 * 1024:
+                                    raise ValueError("Аудиофайл превышает лимит Telegram (49 МБ)")
+                                downloaded = 0
                                 with open(path, "wb") as output:
                                     async for chunk in response.content.iter_chunked(256 * 1024):
+                                        downloaded += len(chunk)
+                                        if downloaded > 49 * 1024 * 1024:
+                                            raise ValueError("Аудиофайл превышает лимит Telegram (49 МБ)")
                                         output.write(chunk)
                         if os.path.getsize(path) < 1024:
                             raise ValueError("Источник вернул пустой аудиофайл")
-                        meta = {"title": candidate.get("title", ""), "author": candidate.get("author", "")}
+                        meta = {
+                            "title": candidate.get("title", ""),
+                            "author": candidate.get("author", ""),
+                            "source": candidate.get("source", ""),
+                            "license": candidate.get("license_url") or candidate.get("license", ""),
+                            "attribution": candidate.get("attribution", ""),
+                            "landing_url": candidate.get("landing_url", ""),
+                        }
                     else:
                         try:
                             path, meta = await download_audio(candidate["url"])
@@ -4092,7 +4106,13 @@ async def music_search_callback(c: CallbackQuery):
             await c.message.answer_audio(
                 FSInputFile(path), title=title[:64] or None,
                 performer=author[:64] or None,
-                caption=f"🎵 {html.escape(title)}"[:1024],
+                caption="\n".join(part for part in [
+                f"🎵 {html.escape(title)}",
+                f"👤 {html.escape(author)}" if author else "",
+                f"Источник: {html.escape(str(meta.get('source') or item.get('source') or ''))}" if (meta.get("source") or item.get("source")) else "",
+                f"Лицензия: {html.escape(str(meta.get('license') or item.get('license_url') or item.get('license') or ''))}" if (meta.get("license") or item.get("license_url") or item.get("license")) else "",
+                html.escape(str(meta.get("attribution") or item.get("attribution") or "")) if (meta.get("attribution") or item.get("attribution")) else "",
+            ] if part)[:1024],
             )
             record_service("Music search", True)
             record_feature_usage("music_search_download", c.from_user.id)
