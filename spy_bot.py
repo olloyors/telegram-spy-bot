@@ -1350,9 +1350,9 @@ TEXTS = {
         "en": "\n👤 {sender}\n  💬 messages: {messages}\n  ✏️ edits: {edited}\n  🗑 deletions: {deleted}",
     },
     "mp3_usage": {
-        "ru": "Использование: /mp3 <ссылка>\nПоддерживаются: YouTube, YouTube Music, SoundCloud, Spotify",
-        "uz": "Foydalanish: /mp3 <havola>\nQo'llab-quvvatlanadi: YouTube, YouTube Music, SoundCloud, Spotify",
-        "en": "Usage: /mp3 <link>\nSupported: YouTube, YouTube Music, SoundCloud, Spotify",
+        "ru": "Отправьте /mp3 и название песни или ссылку. Поддерживаются YouTube, YouTube Music, SoundCloud и Spotify; Spotify ищется через музыкальный поиск.",
+        "uz": "/mp3 bilan qo'shiq nomi yoki havolasini yuboring. YouTube, YouTube Music, SoundCloud va Spotify qo'llab-quvvatlanadi.",
+        "en": "Send /mp3 with a song title or link. Supports YouTube, YouTube Music, SoundCloud and Spotify.",
     },
     "mp3_unsupported": {
         "ru": "⛔️ Эта ссылка не поддерживается для скачивания музыки.\nПоддерживаются: YouTube, YouTube Music, SoundCloud, Spotify",
