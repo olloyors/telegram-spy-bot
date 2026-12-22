@@ -2133,6 +2133,63 @@ async def cmd_importdb(m: Message):
     )
 
 
+PHOTO_ALBUMS: dict[str, list[Message]] = {}
+PHOTO_ALBUM_TASKS: dict[str, asyncio.Task] = {}
+
+async def _make_photo_pdf(messages: list[Message], chat_id: int):
+    """Собирает одно или несколько фото Telegram в многостраничный PDF."""
+    from PIL import Image, ImageOps
+    status = await bot.send_message(chat_id, "📄 Собираю фотографии в PDF…")
+    try:
+        with tempfile.TemporaryDirectory(prefix="photo_pdf_") as temp_dir:
+            pages = []
+            for index, message in enumerate(messages, start=1):
+                if not message.photo:
+                    continue
+                image_path = os.path.join(temp_dir, f"photo_{index}.jpg")
+                await bot.download(message.photo[-1], destination=image_path)
+                with Image.open(image_path) as source:
+                    page = ImageOps.exif_transpose(source).convert("RGB")
+                    pages.append(page.copy())
+            if not pages:
+                raise ValueError("В сообщении нет фотографий.")
+            pdf_path = os.path.join(temp_dir, "photos.pdf")
+            pages[0].save(pdf_path, "PDF", save_all=True, append_images=pages[1:], resolution=150.0)
+            for page in pages:
+                page.close()
+            await bot.send_document(
+                chat_id, FSInputFile(pdf_path, filename="photos.pdf"),
+                caption=f"✅ Готово! PDF создан: {len(pages)} фото — {len(pages)} страниц.",
+            )
+        try:
+            await status.delete()
+        except Exception:
+            pass
+    except Exception as exc:
+        logging.exception("Photo to PDF conversion failed")
+        await status.edit_text(f"❌ Не удалось создать PDF: {clean_error(exc)}")
+
+async def _finish_photo_album(key: str):
+    try:
+        await asyncio.sleep(1.2)
+        messages = PHOTO_ALBUMS.pop(key, [])
+        if messages:
+            messages.sort(key=lambda item: item.message_id)
+            await _make_photo_pdf(messages, messages[0].chat.id)
+    finally:
+        PHOTO_ALBUM_TASKS.pop(key, None)
+
+@dp.message(F.photo, lambda m: m.chat.type == "private" and not m.business_connection_id)
+async def convert_photo_to_pdf(m: Message):
+    """Фото, отправленные боту, автоматически превращаются в PDF; альбом — в один файл."""
+    if not m.media_group_id:
+        await _make_photo_pdf([m], m.chat.id)
+        return
+    key = f"{m.chat.id}:{m.media_group_id}"
+    PHOTO_ALBUMS.setdefault(key, []).append(m)
+    if key not in PHOTO_ALBUM_TASKS:
+        PHOTO_ALBUM_TASKS[key] = asyncio.create_task(_finish_photo_album(key))
+
 @dp.message(
     lambda m: (
         m.chat.type == "private"
