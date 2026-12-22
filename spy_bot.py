@@ -3550,8 +3550,97 @@ async def download_audius_track(track_id: str) -> tuple[str, dict]:
         raise
 
 
+async def search_archive_audio(query: str) -> list[dict]:
+    """Ищет аудиофайлы Internet Archive с явно указанной Creative Commons лицензией."""
+    timeout = aiohttp.ClientTimeout(total=18)
+    try:
+        params = {
+            "q": f'mediatype:audio AND (title:"{query}" OR creator:"{query}")',
+            "fl[]": ["identifier", "title", "creator"],
+            "rows": 8, "page": 1, "output": "json",
+        }
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get("https://archive.org/advancedsearch.php", params=params) as resp:
+                resp.raise_for_status()
+                payload = await resp.json()
+            docs = (payload.get("response") or {}).get("docs") or []
+
+            async def inspect(doc):
+                identifier = doc.get("identifier")
+                if not identifier:
+                    return None
+                try:
+                    async with session.get(f"https://archive.org/metadata/{identifier}") as resp:
+                        resp.raise_for_status()
+                        metadata = await resp.json()
+                    meta = metadata.get("metadata") or {}
+                    license_url = str(meta.get("licenseurl") or meta.get("rights") or "").lower()
+                    if "creativecommons.org" not in license_url and "public domain" not in license_url:
+                        return None
+                    files = metadata.get("files") or []
+                    audio = next((f for f in files if str(f.get("name", "")).lower().endswith(".mp3") and f.get("source") != "original" or str(f.get("name", "")).lower().endswith(".mp3")), None)
+                    if not audio:
+                        return None
+                    filename = audio.get("name")
+                    from urllib.parse import quote
+                    file_url = f"https://archive.org/download/{identifier}/{quote(filename, safe='/')}"
+                    creator = meta.get("creator") or doc.get("creator") or ""
+                    if isinstance(creator, list):
+                        creator = ", ".join(str(x) for x in creator[:2])
+                    return {
+                        "url": file_url, "file_url": file_url, "source": "Internet Archive",
+                        "title": meta.get("title") or doc.get("title") or query,
+                        "author": creator, "duration": None,
+                    }
+                except Exception as exc:
+                    logging.info("Internet Archive item skipped: %s", clean_error(exc))
+                    return None
+
+            checked = await asyncio.gather(*(inspect(doc) for doc in docs))
+            return [item for item in checked if item]
+    except Exception as exc:
+        logging.info("Internet Archive search unavailable: %s", clean_error(exc))
+        return []
+
+
+async def search_wikimedia_audio(query: str) -> list[dict]:
+    """Ищет аудио в Wikimedia Commons и оставляет файлы с CC или public domain."""
+    timeout = aiohttp.ClientTimeout(total=15)
+    try:
+        params = {
+            "action": "query", "format": "json", "generator": "search",
+            "gsrsearch": f'filetype:audio {query}', "gsrnamespace": 6,
+            "gsrlimit": 10, "prop": "imageinfo", "iiprop": "url|extmetadata",
+        }
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get("https://commons.wikimedia.org/w/api.php", params=params,
+                                   headers={"User-Agent": "TelegramMusicBot/1.0"}) as resp:
+                resp.raise_for_status()
+                payload = await resp.json()
+        results = []
+        for page in (payload.get("query") or {}).get("pages", {}).values():
+            info = (page.get("imageinfo") or [{}])[0]
+            meta = info.get("extmetadata") or {}
+            license_name = (meta.get("LicenseShortName") or {}).get("value", "").lower()
+            if not any(term in license_name for term in ("cc0", "cc by", "cc-by", "public domain")):
+                continue
+            url = info.get("url")
+            if not url or not url.lower().split("?")[0].endswith((".mp3", ".ogg", ".oga", ".flac", ".wav")):
+                continue
+            title = page.get("title", "Audio").removeprefix("File:")
+            results.append({
+                "url": url, "file_url": url, "source": "Wikimedia Commons",
+                "title": title, "author": (meta.get("Artist") or {}).get("value", ""),
+                "duration": None,
+            })
+        return results
+    except Exception as exc:
+        logging.info("Wikimedia audio search unavailable: %s", clean_error(exc))
+        return []
+
+
 async def search_music_candidates(query: str, page: int = 0) -> list[dict]:
-    """Параллельно ищет в YouTube, SoundCloud и Audius; кэширует выдачу на 3 минуты."""
+    """Параллельно ищет в YouTube, SoundCloud, Audius и открытых аудиоархивах."""
     normalized = " ".join(query.casefold().split())
     now = time.monotonic()
     cached = MUSIC_SEARCH_CACHE.get(normalized)
@@ -3590,13 +3679,15 @@ async def search_music_candidates(query: str, page: int = 0) -> list[dict]:
                 logging.info("%s search unavailable: %s", source, clean_error(exc))
             return results
 
-        soundcloud, youtube, audius = await asyncio.gather(
+        soundcloud, youtube, audius, archive_audio, wikimedia = await asyncio.gather(
             loop.run_in_executor(None, _search_source, "scsearch10:", "SoundCloud"),
             loop.run_in_executor(None, _search_source, "ytsearch10:", "YouTube"),
             search_audius_tracks(query),
+            search_archive_audio(query),
+            search_wikimedia_audio(query),
         )
         found, seen = [], set()
-        for item in audius + soundcloud + youtube:
+        for item in audius + archive_audio + wikimedia + soundcloud + youtube:
             if item["url"] not in seen:
                 seen.add(item["url"])
                 found.append(item)
@@ -3828,6 +3919,19 @@ async def music_search_callback(c: CallbackQuery):
                 try:
                     if candidate.get("source") == "Audius" and candidate.get("track_id"):
                         path, meta = await download_audius_track(candidate["track_id"])
+                    elif candidate.get("file_url"):
+                        tmp_dir = tempfile.mkdtemp(prefix="open_audio_")
+                        path = os.path.join(tmp_dir, "audio" + os.path.splitext(candidate["file_url"].split("?")[0])[1])
+                        timeout = aiohttp.ClientTimeout(total=180)
+                        async with aiohttp.ClientSession(timeout=timeout) as session:
+                            async with session.get(candidate["file_url"]) as response:
+                                response.raise_for_status()
+                                with open(path, "wb") as output:
+                                    async for chunk in response.content.iter_chunked(256 * 1024):
+                                        output.write(chunk)
+                        if os.path.getsize(path) < 1024:
+                            raise ValueError("Источник вернул пустой аудиофайл")
+                        meta = {"title": candidate.get("title", ""), "author": candidate.get("author", "")}
                     else:
                         try:
                             path, meta = await download_audio(candidate["url"])
