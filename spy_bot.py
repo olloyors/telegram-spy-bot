@@ -162,7 +162,8 @@ TIKTOK_RE = re.compile(
     r"https?://(?:www\.|vm\.|vt\.)?tiktok\.com/\S+", re.IGNORECASE
 )
 YOUTUBE_RE = re.compile(
-    r"https?://(?:www\.)?(?:youtube\.com/(?:watch\?\S*v=|shorts/)\S+|youtu\.be/\S+)",
+    r"https?://(?:(?:www|m)\\.)?youtube\\.com/(?:watch\\?[^\\s]*v=|shorts/|live/|embed/|v/)[^\\s&]+"
+    r"|https?://youtu\\.be/[^\\s?]+",
     re.IGNORECASE,
 )
 PINTEREST_RE = re.compile(
@@ -240,6 +241,8 @@ async def download_media(url: str, quality_height: int | None = None) -> tuple[l
         "sleep_interval_requests": 1,
     }
     if YOUTUBE_RE.search(url):
+        # TV player client помогает получать публичные форматы без API-ключа.
+        opts["extractor_args"] = {"youtube": {"player_client": ["tv"]}}
         # По умолчанию берём лучшее доступное качество без искусственного лимита 720p.
         # Если пользователь явно выбрал качество, учитываем его без дополнительного потолка.
         if quality_height:
@@ -352,7 +355,11 @@ async def available_youtube_qualities(url: str) -> list[int]:
     """Возвращает реально доступные высоты YouTube-видео без скачивания."""
     loop = asyncio.get_running_loop()
     def _probe():
-        opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True}
+        opts = {
+            "quiet": True, "no_warnings": True, "noplaylist": True,
+            "skip_download": True,
+            "extractor_args": {"youtube": {"player_client": ["tv"]}},
+        }
         with YoutubeDL(_with_local_cookies(opts)) as ydl:
             info = ydl.extract_info(url, download=False)
         heights = {int(f["height"]) for f in info.get("formats", [])
@@ -406,6 +413,7 @@ async def download_audio(query_or_url: str) -> tuple[str, dict]:
         "file_access_retries": 3,
         "sleep_interval_requests": 1,
         "format": "bestaudio/best",
+        "extractor_args": {"youtube": {"player_client": ["tv"]}},
         "postprocessors": [{
             "key": "FFmpegExtractAudio",
             "preferredcodec": "mp3",
