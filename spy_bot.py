@@ -1088,7 +1088,7 @@ LANG_KEYBOARD = InlineKeyboardMarkup(
     ]]
 )
 
-TERMS_VERSION = "2026-12-22"
+TERMS_VERSION = "2026-12-22-v2"
 TERMS_KEYBOARD = InlineKeyboardMarkup(inline_keyboard=[[
     InlineKeyboardButton(text="✅ Принимаю" , callback_data="terms:accept"),
     InlineKeyboardButton(text="❌ Не принимаю", callback_data="terms:decline"),
