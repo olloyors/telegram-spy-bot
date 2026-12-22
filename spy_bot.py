@@ -1545,6 +1545,76 @@ def features_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def user_panel_text(user_id: int) -> str:
+    """Личная панель пользователя: тариф, лимит и статистика использования."""
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    row = db.execute(
+        "SELECT plan, daily_limit, blocked, allow_mp3, subscription_until FROM user_limits WHERE user_id=?",
+        (user_id,),
+    ).fetchone()
+    plan, daily_limit, blocked, allow_mp3, expiry = row or ("Free", 10, 0, 1, None)
+    used_row = db.execute(
+        "SELECT downloads FROM user_usage WHERE user_id=? AND day=?",
+        (user_id, today),
+    ).fetchone()
+    used = used_row[0] if used_row else 0
+    remaining = "∞" if daily_limit < 0 else str(max(0, daily_limit - used))
+    total = db.execute(
+        "SELECT COUNT(*) FROM download_history WHERE user_id=? AND success=1",
+        (user_id,),
+    ).fetchone()[0]
+    stats = dict(db.execute(
+        "SELECT service, COUNT(*) FROM download_history WHERE user_id=? AND success=1 GROUP BY service",
+        (user_id,),
+    ).fetchall())
+    pdf_count = stats.get("Photo to PDF", 0)
+    expiry_text = time.strftime("%d.%m.%Y", time.localtime(expiry)) if expiry else "без срока"
+    status = "Заблокирован" if blocked else "Активен"
+    return (
+        "👤 <b>МОЙ КАБИНЕТ · YASHIRIN BOT</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"🟢 Статус: <b>{status}</b>\n"
+        f"💎 Тариф: <b>{html.escape(str(plan))}</b>\n"
+        f"📅 Подписка до: <b>{expiry_text}</b>\n\n"
+        "📊 <b>Использование сегодня</b>\n"
+        f"📥 Операций: <b>{used}</b>\n"
+        f"🔋 Осталось: <b>{remaining}</b>\n"
+        f"🎧 MP3: <b>{'включён' if allow_mp3 else 'выключен'}</b>\n\n"
+        "📚 <b>Статистика за всё время</b>\n"
+        f"📦 Всего успешных операций: <b>{total}</b>\n"
+        f"📄 Фото → PDF: <b>{pdf_count}</b>\n"
+        f"▶️ YouTube: <b>{stats.get('YouTube', 0)}</b>\n"
+        f"🎵 MP3: <b>{stats.get('MP3', 0)}</b>\n\n"
+        "Чтобы узнать команды и возможности бота, нажмите «Помощь»."
+    )
+
+
+def user_panel_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔄 Обновить", callback_data="userpanel:refresh"),
+         InlineKeyboardButton(text="❔ Помощь", callback_data="userpanel:help")],
+    ])
+
+
+@dp.message(Command("my"))
+async def on_user_panel(m: Message):
+    register_user(m.from_user)
+    await m.answer(user_panel_text(m.from_user.id), parse_mode="HTML", reply_markup=user_panel_keyboard())
+
+
+@dp.callback_query(F.data.startswith("userpanel:"))
+async def user_panel_action(c: CallbackQuery):
+    action = c.data.split(":", 1)[1]
+    if action == "refresh":
+        await c.message.edit_text(user_panel_text(c.from_user.id), parse_mode="HTML", reply_markup=user_panel_keyboard())
+        await c.answer("Обновлено")
+    elif action == "help":
+        lang = get_lang(c.message.chat.id)
+        me = await bot.get_me()
+        await c.message.answer(t("help_text", lang).format(username=me.username))
+        await c.answer()
+
+
 @dp.message(Command("panel"))
 async def on_panel(m: Message):
     if not is_admin(m.from_user.id):
