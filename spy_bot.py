@@ -3159,25 +3159,61 @@ async def on_mp3(m: Message):
     if len(parts) < 2:
         await m.answer(t("mp3_usage", lang))
         return
-    url = parts[1].strip()
+    query_or_url = parts[1].strip()
+    status = await m.answer("🔎 Определяю источник музыки…")
 
-    status = await m.answer(t("insta_downloading", lang))
+    # Spotify и текстовый запрос переводим в общий поиск YouTube/SoundCloud
+    # с выбором результата; поддерживаемые ссылки скачиваем напрямую.
     try:
-        if SPOTIFY_RE.search(url):
-            title = await spotify_track_title(url)
-            if not title:
+        if SPOTIFY_RE.search(query_or_url):
+            query = await spotify_track_title(query_or_url)
+            if not query:
                 await status.edit_text(t("mp3_spotify_not_found", lang))
                 return
-            path, meta = await download_audio(f"ytsearch1:{title}")
-        elif DIRECT_AUDIO_RE.search(url):
-            path, meta = await download_audio(url)
+            items = await search_music_candidates(query, 0)
+            if not items:
+                await status.edit_text("Не нашёл подходящий трек. Попробуйте отправить название исполнителя и песни.")
+                return
+            record_feature_usage("music_search", m.from_user.id)
+            PENDING_MUSIC_SEARCHES[m.chat.id] = {
+                "user_id": m.from_user.id, "query": query, "page": 0, "items": items,
+            }
+            await status.edit_text(
+                music_results_text(query, items, 0),
+                parse_mode="HTML",
+                reply_markup=music_results_keyboard(m.chat.id, 0, len(items)),
+                disable_web_page_preview=True,
+            )
+            return
+        if not ANY_LINK_RE.search(query_or_url):
+            query = query_or_url
+            if len(query) > 120:
+                await status.edit_text("Слишком длинный запрос. Напишите название песни или исполнителя короче.")
+                return
+            items = await search_music_candidates(query, 0)
+            if not items or not music_query_matches_results(query, items):
+                await status.edit_text("Музыки нет.")
+                return
+            record_feature_usage("music_search", m.from_user.id)
+            PENDING_MUSIC_SEARCHES[m.chat.id] = {
+                "user_id": m.from_user.id, "query": query, "page": 0, "items": items,
+            }
+            await status.edit_text(
+                music_results_text(query, items, 0),
+                parse_mode="HTML",
+                reply_markup=music_results_keyboard(m.chat.id, 0, len(items)),
+                disable_web_page_preview=True,
+            )
+            return
+        if DIRECT_AUDIO_RE.search(query_or_url):
+            path, meta = await download_audio(query_or_url)
         else:
-            await status.edit_text(t("mp3_unsupported", lang))
+            await status.edit_text("Эту ссылку не поддерживаю. Отправьте YouTube, YouTube Music, SoundCloud или Spotify.")
             return
     except Exception as e:
         record_service("MP3", False)
         record_error("mp3", e)
-        await status.edit_text(friendly_download_error(e, url))
+        await status.edit_text(friendly_download_error(e, query_or_url))
         return
 
     record_service("MP3", True)
