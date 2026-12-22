@@ -1617,9 +1617,20 @@ async def user_panel_action(c: CallbackQuery):
 
 @dp.message(Command("panel"))
 async def on_panel(m: Message):
-    if not is_admin(m.from_user.id):
-        return await m.answer("⛔ Доступ запрещён.")
-    await m.answer(panel_home_text(m.from_user.id), parse_mode="HTML", reply_markup=panel_keyboard(m.from_user.id))
+    register_user(m.from_user)
+    # Автоматически показываем панель в соответствии с ролью Telegram ID.
+    if is_admin(m.from_user.id):
+        await m.answer(
+            panel_home_text(m.from_user.id),
+            parse_mode="HTML",
+            reply_markup=panel_keyboard(m.from_user.id),
+        )
+    else:
+        await m.answer(
+            user_panel_text(m.from_user.id),
+            parse_mode="HTML",
+            reply_markup=user_panel_keyboard(),
+        )
 
 
 _pending_admin_add: set[int] = set()
