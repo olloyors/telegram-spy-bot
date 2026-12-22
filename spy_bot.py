@@ -3294,6 +3294,41 @@ async def on_download_choice(c: CallbackQuery):
         await c.message.edit_text("Не удалось скачать выбранный вариант. Возможно, он недоступен или файл превышает лимит отправки.")
 
 
+@dp.message(lambda m: m.text and SPOTIFY_RE.search(m.text))
+async def on_spotify_music_link(m: Message):
+    """Spotify URL автоматически превращается в запрос музыкального поиска."""
+    register_user(m.from_user)
+    if m.chat.type != "private":
+        return
+    if not setting("mp3"):
+        return await m.answer("Поиск музыки временно отключён администратором.")
+    access_error = user_access_error(m.from_user.id, "mp3")
+    if access_error:
+        return await m.answer(access_error)
+    url = SPOTIFY_RE.search(m.text).group(0)
+    status = await m.answer("🎵 Определяю композицию Spotify…")
+    try:
+        query = await spotify_track_title(url)
+        if not query:
+            return await status.edit_text(t("mp3_spotify_not_found", get_lang(m.chat.id)))
+        items = await search_music_candidates(query, 0)
+        if not items:
+            return await status.edit_text("Не удалось найти композицию. Попробуйте отправить название исполнителя и песни.")
+        record_feature_usage("music_search", m.from_user.id)
+        PENDING_MUSIC_SEARCHES[m.chat.id] = {
+            "user_id": m.from_user.id, "query": query, "page": 0, "items": items,
+        }
+        await status.edit_text(
+            music_results_text(query, items, 0),
+            parse_mode="HTML",
+            reply_markup=music_results_keyboard(m.chat.id, 0, len(items)),
+            disable_web_page_preview=True,
+        )
+    except Exception as exc:
+        record_error("spotify_music_search", exc)
+        await status.edit_text("Не удалось обработать ссылку Spotify. Попробуйте отправить название трека.")
+
+
 @dp.message(
     lambda m: m.text and ANY_LINK_RE.search(m.text) and not SOCIAL_RE.search(m.text)
 )
