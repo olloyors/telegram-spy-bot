@@ -2169,6 +2169,10 @@ async def _make_photo_pdf(messages: list[Message], chat_id: int):
                 chat_id, FSInputFile(pdf_path, filename="photos.pdf"),
                 caption=f"✅ Готово! PDF создан: {len(pages)} фото — {len(pages)} страниц.",
             )
+            # Считаем одну успешную операцию на каждый готовый PDF (альбом = 1).
+            user = messages[0].from_user if messages else None
+            if user:
+                record_user_download(user.id, service="Photo to PDF")
         try:
             await status.delete()
         except Exception:
