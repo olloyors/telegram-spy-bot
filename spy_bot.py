@@ -2140,6 +2140,7 @@ async def _make_photo_pdf(messages: list[Message], chat_id: int):
     """Собирает одно или несколько фото Telegram в многостраничный PDF."""
     from PIL import Image, ImageOps
     status = await bot.send_message(chat_id, "📄 Собираю фотографии в PDF…")
+    download_bot = Bot(TOKEN)
     try:
         with tempfile.TemporaryDirectory(prefix="photo_pdf_") as temp_dir:
             pages = []
@@ -2148,7 +2149,9 @@ async def _make_photo_pdf(messages: list[Message], chat_id: int):
                     continue
                 source_path = os.path.join(temp_dir, f"source_{index}")
                 jpg_path = os.path.join(temp_dir, f"photo_{index}.jpg")
-                await bot.download(message.photo[-1], destination=source_path)
+                # Всегда скачиваем через официальный облачный Bot API:
+                # Local Bot API может вернуть абсолютный путь внутри другого контейнера Railway.
+                await download_bot.download(message.photo[-1], destination=source_path)
                 # Нормализуем любое поддерживаемое изображение в настоящий JPEG.
                 with Image.open(source_path) as source:
                     jpg_image = ImageOps.exif_transpose(source).convert("RGB")
@@ -2173,6 +2176,8 @@ async def _make_photo_pdf(messages: list[Message], chat_id: int):
     except Exception as exc:
         logging.exception("Photo to PDF conversion failed")
         await status.edit_text(f"❌ Не удалось создать PDF: {clean_error(exc)}")
+    finally:
+        await download_bot.session.close()
 
 async def _finish_photo_album(key: str):
     try:
