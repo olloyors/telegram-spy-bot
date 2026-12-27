@@ -24,7 +24,7 @@ YouTube Shorts, Pinterest, Threads, Twitter/X или VK, бот скачивае
   /stats [ID]       — статистика по собеседникам: сколько сообщений,
                       правок и удалений. Без ID — по всем чатам сразу,
                       с ID — только по одному чату (ID из /contacts)
-  Текстовый запрос  — ищет разрешённый к скачиванию трек в Jamendo и сразу отправляет MP3.\n  /mp3 <ссылка>     — скачивает музыку (YouTube, YouTube Music,
+  Текстовый запрос  — ищет композиции в доступных музыкальных источниках.\n  /mp3 <ссылка>     — скачивает музыку (YouTube, YouTube Music,
                       SoundCloud, Spotify) и присылает как аудио.
                       Для Spotify ищет тот же трек на YouTube по
                       названию, так как сам Spotify защищён от скачивания.
@@ -3243,61 +3243,6 @@ async def admin_audit_log(m: Message):
         lines.append(f"• {fmt_date(ts)} — {html.escape(action)} {target or ''} {html.escape(details or '')}")
     await m.answer("\n".join(lines), parse_mode="HTML")
 
-async def search_jamendo_track(query: str) -> tuple[str, dict]:
-    """Ищет разрешённый к скачиванию трек в Jamendo и сохраняет MP3."""
-    client_id = os.environ.get("JAMENDO_CLIENT_ID", "").strip()
-    if not client_id:
-        raise RuntimeError("Не настроен JAMENDO_CLIENT_ID в переменных Railway.")
-    params = {
-        "client_id": client_id,
-        "format": "json",
-        "limit": 1,
-        "namesearch": query[:120],
-        "audioformat": "mp32",
-        "audiodlformat": "mp32",
-        "order": "popularity_total_desc",
-    }
-    timeout = aiohttp.ClientTimeout(total=45, connect=15)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.get("https://api.jamendo.com/v3.0/tracks/", params=params) as resp:
-            resp.raise_for_status()
-            payload = await resp.json(content_type=None)
-        tracks = payload.get("results") or []
-        if not tracks:
-            raise LookupError("По этому запросу музыка не найдена в каталоге Jamendo.")
-        track = tracks[0]
-        if not track.get("audiodownload_allowed") or not track.get("audiodownload"):
-            raise LookupError("Для найденной композиции скачивание не разрешено автором.")
-        tmp_dir = tempfile.mkdtemp(prefix="jamendo_")
-        path = os.path.join(tmp_dir, "track.mp3")
-        try:
-            async with session.get(track["audiodownload"], allow_redirects=True) as resp:
-                resp.raise_for_status()
-                size = int(resp.headers.get("Content-Length") or 0)
-                if size and size > 45 * 1024 * 1024:
-                    raise ValueError("Файл слишком большой для отправки через бота.")
-                written = 0
-                with open(path, "wb") as out:
-                    async for chunk in resp.content.iter_chunked(64 * 1024):
-                        written += len(chunk)
-                        if written > 45 * 1024 * 1024:
-                            raise ValueError("Файл слишком большой для отправки через бота.")
-                        out.write(chunk)
-            if not os.path.isfile(path) or os.path.getsize(path) == 0:
-                raise FileNotFoundError("Музыкальный файл пуст.")
-            meta = {
-                "title": track.get("name") or "Без названия",
-                "author": track.get("artist_name") or "Неизвестный исполнитель",
-                "url": track.get("shareurl") or "https://www.jamendo.com/",
-                "license": track.get("license_ccurl") or "",
-            }
-            return path, meta
-        except Exception:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            raise
-
-
-@dp.message(Command("mp3"))
 async def on_mp3(m: Message):
     register_user(m.from_user)
     if not setting("mp3"):
@@ -3876,48 +3821,6 @@ async def search_openverse_audio(query: str) -> list[dict]:
         return []
 
 
-async def search_jamendo_tracks(query: str) -> list[dict]:
-    """Ищет разрешённые к скачиванию треки Jamendo через существующий Melo Client ID."""
-    client_id = os.environ.get("JAMENDO_CLIENT_ID", "e99e1600").strip()
-    if not client_id:
-        return []
-    params = {
-        "client_id": client_id, "format": "json", "search": query[:120],
-        "limit": 10, "audioformat": "mp32", "audiodlformat": "mp32",
-        "include": "licenses", "type": "single albumtrack",
-    }
-    timeout = aiohttp.ClientTimeout(total=18, connect=8)
-    try:
-        async with aiohttp.ClientSession(
-            timeout=timeout, headers={"User-Agent": "MeloMusic/1.0"}
-        ) as session:
-            async with session.get("https://api.jamendo.com/v3.0/tracks/", params=params) as resp:
-                resp.raise_for_status()
-                payload = await resp.json(content_type=None)
-        if payload.get("headers", {}).get("status") != "success":
-            return []
-        results = []
-        for track in payload.get("results") or []:
-            audio_url = track.get("audiodownload") or track.get("audio")
-            if not audio_url or not str(audio_url).startswith("https://"):
-                continue
-            if track.get("audiodownload_allowed") is False:
-                continue
-            results.append({
-                "url": track.get("shareurl") or track.get("shorturl") or audio_url,
-                "file_url": audio_url, "source": "Jamendo",
-                "title": track.get("name") or query,
-                "author": track.get("artist_name") or "",
-                "duration": track.get("duration"),
-                "license": track.get("license_ccurl") or "",
-                "track_id": str(track.get("id") or ""),
-            })
-        return results
-    except Exception as exc:
-        logging.info("Jamendo search unavailable: %s", clean_error(exc))
-        return []
-
-
 async def search_music_candidates(query: str, page: int = 0) -> list[dict]:
     """Параллельно ищет в YouTube, SoundCloud, Audius и открытых аудиоархивах."""
     normalized = " ".join(query.casefold().split())
@@ -3958,7 +3861,7 @@ async def search_music_candidates(query: str, page: int = 0) -> list[dict]:
                 logging.info("%s search unavailable: %s", source, clean_error(exc))
             return results
 
-        soundcloud, youtube, audius, archive_audio, wikimedia, ccmixter, openverse, jamendo = await asyncio.gather(
+        soundcloud, youtube, audius, archive_audio, wikimedia, ccmixter, openverse = await asyncio.gather(
             loop.run_in_executor(None, _search_source, "scsearch10:", "SoundCloud"),
             loop.run_in_executor(None, _search_source, "ytsearch10:", "YouTube"),
             search_audius_tracks(query),
@@ -3966,10 +3869,9 @@ async def search_music_candidates(query: str, page: int = 0) -> list[dict]:
             search_wikimedia_audio(query),
             search_ccmixter_tracks(query),
             search_openverse_audio(query),
-            search_jamendo_tracks(query),
         )
         found, seen = [], set()
-        for item in jamendo + audius + openverse + ccmixter + archive_audio + wikimedia + soundcloud + youtube:
+        for item in audius + openverse + ccmixter + archive_audio + wikimedia + soundcloud + youtube:
             if item["url"] not in seen:
                 seen.add(item["url"])
                 found.append(item)
