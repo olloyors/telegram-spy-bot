@@ -4494,7 +4494,7 @@ ADMIN_API_PORT = int(os.getenv("PORT", "8080"))
 
 @web.middleware
 async def admin_api_auth(request, handler):
-    if request.path == "/admin-api/health":
+    if request.path in ("/health", "/admin-api/health"):
         return await handler(request)
     supplied = request.headers.get("X-Admin-Service-Token", "")
     if not ADMIN_API_SECRET or not secrets.compare_digest(supplied, ADMIN_API_SECRET):
