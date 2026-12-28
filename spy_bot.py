@@ -4506,7 +4506,7 @@ async def admin_api_auth(request, handler):
         if not init_data or time.time() - auth_date > 86400 or auth_date > time.time() + 60:
             raise ValueError("Expired Telegram initData")
         secret_key = hmac.new(b"WebAppData", TOKEN.encode(), hashlib.sha256).digest()
-        check_string = "\\n".join(f"{k}={v}" for k, v in sorted(parsed.items()) if k != "hash")
+        check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()) if k != "hash")
         expected = hmac.new(secret_key, check_string.encode(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(expected, parsed.get("hash", "")):
             raise ValueError("Invalid Telegram initData")
