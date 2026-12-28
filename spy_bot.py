@@ -4700,7 +4700,8 @@ async def main():
         monitor_task.cancel()
         concerts_task.cancel()
         await asyncio.gather(monitor_task, concerts_task, return_exceptions=True)
-        if api_runner:\n            await api_runner.cleanup()
+        if api_runner:
+            await api_runner.cleanup()
 
 
 if __name__ == "__main__":
