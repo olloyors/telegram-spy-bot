@@ -4675,6 +4675,7 @@ async def start_admin_http_api():
         logging.warning("ADMIN_API_SECRET is missing; private admin HTTP API disabled")
         return None
     app = web.Application(middlewares=[admin_api_auth], client_max_size=64 * 1024)
+    app.router.add_get("/health", admin_api_health)
     app.router.add_get("/admin-api/health", admin_api_health)
     app.router.add_get("/admin-api/overview", admin_api_overview)
     app.router.add_get("/admin-api/users", admin_api_users)
