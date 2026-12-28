@@ -4376,11 +4376,11 @@ def _concert_event_text(event: dict) -> str:
         url = "https://kudago.com/msk/"
     safe_url = html.escape(url, quote=True)
     return (
-        "🎤 <b>Новый концерт в Москве</b>\\n\\n"
-        f"<b>{title}</b>\\n"
-        f"📅 {date_text}\\n"
-        f"📍 {venue}\\n"
-        f"🎟 {price_text}\\n\\n"
+        "🎤 <b>Новый концерт в Москве</b>\n\n"
+        f"<b>{title}</b>\n"
+        f"📅 {date_text}\n"
+        f"📍 {venue}\n"
+        f"🎟 {price_text}\n\n"
         f'<a href="{safe_url}">Подробнее и билеты</a>'
     )
 
