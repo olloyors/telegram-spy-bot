@@ -51,6 +51,7 @@ from zoneinfo import ZoneInfo
 import secrets
 
 import aiohttp
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
@@ -4476,16 +4477,202 @@ async def concerts_monitor():
         await asyncio.sleep(CONCERTS_POLL_INTERVAL)
 
 
+# ---------------------------------------------------------------------------
+# Private HTTP API for the Telegram Mini App admin console.
+# The public-facing API is protected by a service-to-service bearer secret.
+# Melo validates Telegram initData and admin membership before proxying here.
+# ---------------------------------------------------------------------------
+
+ADMIN_API_SECRET = os.getenv("ADMIN_API_SECRET", "")
+ADMIN_API_PORT = int(os.getenv("PORT", "8080"))
+
+
+@web.middleware
+async def admin_api_auth(request, handler):
+    if request.path == "/admin-api/health":
+        return await handler(request)
+    supplied = request.headers.get("X-Admin-Service-Token", "")
+    if not ADMIN_API_SECRET or not secrets.compare_digest(supplied, ADMIN_API_SECRET):
+        return web.json_response({"detail": "Unauthorized"}, status=401)
+    return await handler(request)
+
+
+async def admin_api_health(request):
+    return web.json_response({"status": "ok", "service": "yashirin-bot-admin-api"})
+
+
+async def admin_api_overview(request):
+    now = int(time.time())
+    users = db.execute("SELECT COUNT(*) FROM user_profiles WHERE started=1").fetchone()[0]
+    active = db.execute(
+        "SELECT COUNT(*) FROM user_profiles WHERE started=1 AND last_active_at>=?",
+        (now - 86400,),
+    ).fetchone()[0]
+    downloads = db.execute("SELECT COUNT(*) FROM download_history WHERE success=1").fetchone()[0]
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    downloads_today = db.execute(
+        "SELECT COUNT(*) FROM download_history WHERE success=1 AND date(created_at,'unixepoch')=?",
+        (today,),
+    ).fetchone()[0]
+    services = [
+        {"service": row[0], "requests": row[1], "successes": row[2], "failures": row[3]}
+        for row in db.execute(
+            "SELECT service,requests,successes,failures FROM service_stats ORDER BY requests DESC"
+        ).fetchall()
+    ]
+    return web.json_response({
+        "users_total": users, "active_24h": active,
+        "downloads_total": downloads, "downloads_today": downloads_today,
+        "active_downloads": ACTIVE_DOWNLOADS,
+        "uptime_seconds": int(time.monotonic() - STARTED_AT),
+        "services": services,
+    })
+
+
+async def admin_api_users(request):
+    q = (request.query.get("q") or "").strip()[:100]
+    try:
+        limit = max(1, min(100, int(request.query.get("limit", "50"))))
+        offset = max(0, int(request.query.get("offset", "0")))
+    except ValueError:
+        return web.json_response({"detail": "Invalid pagination"}, status=400)
+    where = "WHERE p.started=1"
+    params = []
+    if q:
+        if q.isdigit():
+            where += " AND (p.user_id=? OR p.username LIKE ? OR p.first_name LIKE ?)"
+            params.extend([int(q), f"%{q}%", f"%{q}%"])
+        else:
+            where += " AND (p.username LIKE ? OR p.first_name LIKE ?)"
+            params.extend([f"%{q.lstrip('@')}%", f"%{q}%"])
+    total = db.execute(f"SELECT COUNT(*) FROM user_profiles p {where}", params).fetchone()[0]
+    rows = db.execute(
+        f"""SELECT p.user_id,p.first_name,p.username,p.registered_at,p.last_active_at,
+                   COALESCE(l.plan,'Unlimited'),COALESCE(l.daily_limit,-1),
+                   COALESCE(l.blocked,0),l.subscription_until,
+                   COALESCE((SELECT SUM(downloads) FROM user_usage u WHERE u.user_id=p.user_id),0),
+                   COALESCE((SELECT COUNT(*) FROM download_history h WHERE h.user_id=p.user_id AND h.success=1),0)
+            FROM user_profiles p LEFT JOIN user_limits l ON l.user_id=p.user_id
+            {where} ORDER BY p.last_active_at DESC LIMIT ? OFFSET ?""",
+        [*params, limit, offset],
+    ).fetchall()
+    return web.json_response({
+        "total": total, "limit": limit, "offset": offset,
+        "users": [{
+            "user_id": r[0], "first_name": r[1], "username": r[2],
+            "registered_at": r[3], "last_active_at": r[4], "plan": r[5],
+            "daily_limit": r[6], "blocked": bool(r[7]), "subscription_until": r[8],
+            "downloads_today": r[9], "downloads_total": r[10],
+        } for r in rows],
+    })
+
+
+async def admin_api_update_user(request):
+    try:
+        uid = int(request.match_info["user_id"])
+        body = await request.json()
+    except (ValueError, TypeError):
+        return web.json_response({"detail": "Invalid request"}, status=400)
+    exists = db.execute("SELECT 1 FROM user_profiles WHERE user_id=? AND started=1", (uid,)).fetchone()
+    if not exists:
+        return web.json_response({"detail": "Started bot user not found"}, status=404)
+    allowed = {"plan", "daily_limit", "blocked", "subscription_days"}
+    if not isinstance(body, dict) or not body or set(body) - allowed:
+        return web.json_response({"detail": "Unsupported fields"}, status=400)
+    row = db.execute(
+        "SELECT plan,daily_limit,blocked,allow_mp3,subscription_until FROM user_limits WHERE user_id=?",
+        (uid,),
+    ).fetchone()
+    current = list(row or ("Unlimited", -1, 0, 1, None))
+    if "plan" in body:
+        plans = {"Free": 5, "Premium": 50, "VIP": 200, "Unlimited": -1}
+        plan = str(body["plan"])
+        if plan not in plans:
+            return web.json_response({"detail": "Invalid plan"}, status=400)
+        current[0], current[1] = plan, plans[plan]
+    if "daily_limit" in body:
+        try:
+            value = int(body["daily_limit"])
+            if value < -1: raise ValueError
+            current[1] = value
+            if "plan" not in body: current[0] = "Custom"
+        except (ValueError, TypeError):
+            return web.json_response({"detail": "Invalid daily_limit"}, status=400)
+    if "blocked" in body:
+        if not isinstance(body["blocked"], bool):
+            return web.json_response({"detail": "blocked must be boolean"}, status=400)
+        current[2] = int(body["blocked"])
+    if "subscription_days" in body:
+        try:
+            days = int(body["subscription_days"])
+            if days < 0 or days > 3650: raise ValueError
+            current[4] = int(time.time()) + days * 86400 if days else None
+        except (ValueError, TypeError):
+            return web.json_response({"detail": "Invalid subscription_days"}, status=400)
+    db.execute(
+        """INSERT INTO user_limits(user_id,plan,daily_limit,blocked,allow_mp3,subscription_until)
+           VALUES(?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET
+           plan=excluded.plan,daily_limit=excluded.daily_limit,blocked=excluded.blocked,
+           allow_mp3=excluded.allow_mp3,subscription_until=excluded.subscription_until""",
+        (uid, *current),
+    )
+    db.commit()
+    audit("admin_api_update_user", uid, ",".join(sorted(body.keys())))
+    return web.json_response({"ok": True, "user_id": uid})
+
+
+async def admin_api_broadcast(request):
+    try:
+        body = await request.json()
+        message = str(body.get("text", "")).strip()
+    except Exception:
+        return web.json_response({"detail": "Invalid JSON"}, status=400)
+    if not message or len(message) > 4000:
+        return web.json_response({"detail": "Text must contain 1–4000 characters"}, status=400)
+    ids = [r[0] for r in db.execute(
+        "SELECT user_id FROM user_profiles WHERE started=1 ORDER BY user_id"
+    ).fetchall()]
+    sent = failed = 0
+    for uid in ids:
+        try:
+            await bot.send_message(uid, message)
+            sent += 1
+        except Exception as exc:
+            failed += 1
+            record_error("admin_api_broadcast", exc)
+        await asyncio.sleep(0.05)
+    audit("admin_api_broadcast", None, f"sent={sent}; failed={failed}")
+    return web.json_response({"ok": True, "total": len(ids), "sent": sent, "failed": failed})
+
+
+async def start_admin_http_api():
+    if not ADMIN_API_SECRET:
+        logging.warning("ADMIN_API_SECRET is missing; private admin HTTP API disabled")
+        return None
+    app = web.Application(middlewares=[admin_api_auth], client_max_size=64 * 1024)
+    app.router.add_get("/admin-api/health", admin_api_health)
+    app.router.add_get("/admin-api/overview", admin_api_overview)
+    app.router.add_get("/admin-api/users", admin_api_users)
+    app.router.add_patch("/admin-api/users/{user_id}", admin_api_update_user)
+    app.router.add_post("/admin-api/broadcast", admin_api_broadcast)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", ADMIN_API_PORT)
+    await site.start()
+    logging.info("Private admin API listening on port %s", ADMIN_API_PORT)
+    return runner
+
+
 async def main():
     logging.basicConfig(level=logging.INFO)
-    monitor_task = asyncio.create_task(server_monitor())
+    api_runner = await start_admin_http_api()\n    monitor_task = asyncio.create_task(server_monitor())
     concerts_task = asyncio.create_task(concerts_monitor())
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         monitor_task.cancel()
         concerts_task.cancel()
-        await asyncio.gather(monitor_task, concerts_task, return_exceptions=True)
+        await asyncio.gather(monitor_task, concerts_task, return_exceptions=True)\n        if api_runner:\n            await api_runner.cleanup()
 
 
 if __name__ == "__main__":
