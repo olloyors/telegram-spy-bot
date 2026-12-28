@@ -4517,7 +4517,13 @@ async def admin_api_auth(request, handler):
         request["admin_user_id"] = admin_id
     except PermissionError:
         return web.json_response({"detail": "Admin access required"}, status=403)
-    except Exception:
+    except Exception as exc:
+        # Never log initData, its hash, user payload, or bot token.
+        logging.warning(
+            "Admin Mini App authentication rejected: %s: %s",
+            type(exc).__name__,
+            str(exc)[:160],
+        )
         return web.json_response({"detail": "Invalid Telegram initData"}, status=401)
     return await handler(request)
 
