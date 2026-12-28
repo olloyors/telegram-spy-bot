@@ -4690,6 +4690,19 @@ async def start_admin_http_api():
 
 
 async def main():
+    # Keep the Telegram bot menu button pointed at the Yashirin admin Mini App.
+    panel_url = os.getenv("ADMIN_PANEL_URL", "").strip()
+    if panel_url:
+        try:
+            await bot.set_chat_menu_button(
+                menu_button=MenuButtonWebApp(
+                    text="Админ-панель",
+                    web_app=WebAppInfo(url=panel_url),
+                )
+            )
+            logging.info("Telegram bot menu button updated to Yashirin admin panel")
+        except Exception as exc:
+            logging.warning("Could not update Telegram menu button: %s", clean_error(exc))
     logging.basicConfig(level=logging.INFO)
     api_runner = await start_admin_http_api()
     monitor_task = asyncio.create_task(server_monitor())
