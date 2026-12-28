@@ -647,6 +647,15 @@ db.execute("CREATE INDEX IF NOT EXISTS idx_events_conn_chat_ts ON events(conn_id
 db.execute("CREATE INDEX IF NOT EXISTS idx_download_history_user_time ON download_history(user_id, created_at)")
 db.execute("CREATE INDEX IF NOT EXISTS idx_user_profiles_active ON user_profiles(last_active_at)")
 db.execute("CREATE INDEX IF NOT EXISTS idx_business_contacts_last_seen ON business_contacts(last_seen_at)")
+# Новые концерты Москвы: храним ID уже известных событий, чтобы не рассылать повторы.
+db.execute("""CREATE TABLE IF NOT EXISTS concerts_seen (
+    event_id INTEGER PRIMARY KEY, title TEXT NOT NULL DEFAULT '', first_seen_at INTEGER NOT NULL
+)""")
+db.execute("""CREATE TABLE IF NOT EXISTS bot_runtime_state (
+    key TEXT PRIMARY KEY, value TEXT NOT NULL
+)""")
+db.commit()
+
 db.execute("""CREATE TABLE IF NOT EXISTS feature_usage (
     feature TEXT PRIMARY KEY, uses INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
@@ -4330,14 +4339,146 @@ async def on_delete(d: BusinessMessagesDeleted):
         log_event(d.business_connection_id, d.chat.id, sender, "deleted")
 
 
+
+KUDAGO_API_URL = "https://kudago.com/public-api/v1.4/events/"
+CONCERTS_POLL_INTERVAL = 6 * 60 * 60
+
+
+def _concert_event_text(event: dict) -> str:
+    title = html.escape(str(event.get("title") or "Концерт"))
+    dates = event.get("dates") or []
+    date_text = "Дата уточняется"
+    if isinstance(dates, list) and dates:
+        first = dates[0]
+        if isinstance(first, dict):
+            stamp = first.get("start") or first.get("start_date")
+            if stamp:
+                try:
+                    if isinstance(stamp, (int, float)):
+                        date_text = time.strftime("%d.%m.%Y %H:%M", time.localtime(float(stamp)))
+                    else:
+                        date_text = html.escape(str(stamp).replace("T", " ")[:16])
+                except (ValueError, TypeError, OSError):
+                    pass
+    place = event.get("place")
+    if isinstance(place, dict):
+        place_name = place.get("title") or place.get("name") or ""
+        address = place.get("address") or ""
+    else:
+        place_name, address = str(place or ""), ""
+    venue = html.escape(str(place_name or "Площадка уточняется"))
+    if address:
+        venue += " — " + html.escape(str(address))
+    price = event.get("price")
+    price_text = "Бесплатно" if event.get("is_free") else (html.escape(str(price)[:180]) if price else "Цена уточняется")
+    url = str(event.get("site_url") or "")
+    if not url.startswith("https://"):
+        url = "https://kudago.com/msk/"
+    safe_url = html.escape(url, quote=True)
+    return (
+        "🎤 <b>Новый концерт в Москве</b>\\n\\n"
+        f"<b>{title}</b>\\n"
+        f"📅 {date_text}\\n"
+        f"📍 {venue}\\n"
+        f"🎟 {price_text}\\n\\n"
+        f'<a href="{safe_url}">Подробнее и билеты</a>'
+    )
+
+
+async def _fetch_moscow_concerts() -> list[dict] | None:
+    params = {
+        "lang": "ru", "location": "msk", "actual_since": int(time.time()),
+        "categories": "concert", "page_size": 100,
+        "fields": "id,title,dates,place,price,is_free,site_url,categories",
+        "expand": "dates,place", "text_format": "plain",
+        "order_by": "-publication_date",
+    }
+    timeout = aiohttp.ClientTimeout(total=25, connect=10)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(KUDAGO_API_URL, params=params) as response:
+                response.raise_for_status()
+                payload = await response.json(content_type=None)
+        events = payload.get("results")
+        if not isinstance(events, list):
+            raise ValueError("KudaGo вернул неожиданный формат списка событий")
+        return [event for event in events if isinstance(event, dict) and event.get("id")]
+    except Exception as exc:
+        logging.warning("Moscow concerts fetch failed: %s", clean_error(exc))
+        record_error("concerts_api", exc)
+        return None
+
+
+async def _broadcast_new_concert(event: dict) -> tuple[int, int]:
+    user_ids = [
+        row[0] for row in db.execute(
+            "SELECT user_id FROM user_profiles WHERE started=1 ORDER BY user_id"
+        ).fetchall()
+    ]
+    message = _concert_event_text(event)
+    sent = failed = 0
+    for user_id in user_ids:
+        try:
+            await bot.send_message(user_id, message, parse_mode="HTML", disable_web_page_preview=True)
+            sent += 1
+        except Exception as exc:
+            failed += 1
+            logging.info("Concert notification failed for user %s: %s", user_id, clean_error(exc))
+        await asyncio.sleep(0.05)
+    return sent, failed
+
+
+async def concerts_monitor():
+    """Первый успешный опрос создаёт базовую отметку; далее рассылаются только новые ID."""
+    await asyncio.sleep(20)
+    while True:
+        try:
+            events = await _fetch_moscow_concerts()
+            if events is not None:
+                initialized = db.execute(
+                    "SELECT value FROM bot_runtime_state WHERE key='concerts_baseline_done'"
+                ).fetchone()
+                if not initialized:
+                    for event in events:
+                        db.execute(
+                            "INSERT OR IGNORE INTO concerts_seen(event_id,title,first_seen_at) VALUES (?,?,?)",
+                            (int(event["id"]), str(event.get("title") or "")[:500], int(time.time())),
+                        )
+                    if events:
+                        db.execute(
+                            "INSERT OR REPLACE INTO bot_runtime_state(key,value) VALUES ('concerts_baseline_done','1')"
+                        )
+                        db.commit()
+                        logging.info("Moscow concerts baseline saved: %s events", len(events))
+                else:
+                    for event in events:
+                        event_id = int(event["id"])
+                        cur = db.execute(
+                            "INSERT OR IGNORE INTO concerts_seen(event_id,title,first_seen_at) VALUES (?,?,?)",
+                            (event_id, str(event.get("title") or "")[:500], int(time.time())),
+                        )
+                        db.commit()
+                        if cur.rowcount:
+                            sent, failed = await _broadcast_new_concert(event)
+                            logging.info("New Moscow concert %s: delivered=%s failed=%s", event_id, sent, failed)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logging.exception("Moscow concerts monitor failed: %s", clean_error(exc))
+            record_error("concerts_monitor", exc)
+        await asyncio.sleep(CONCERTS_POLL_INTERVAL)
+
+
 async def main():
     logging.basicConfig(level=logging.INFO)
     monitor_task = asyncio.create_task(server_monitor())
+    concerts_task = asyncio.create_task(concerts_monitor())
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         monitor_task.cancel()
-        await asyncio.gather(monitor_task, return_exceptions=True)
+        concerts_task.cancel()
+        await asyncio.gather(monitor_task, concerts_task, return_exceptions=True)
 
 
 if __name__ == "__main__":
