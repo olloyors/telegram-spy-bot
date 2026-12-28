@@ -4691,14 +4691,16 @@ async def start_admin_http_api():
 
 async def main():
     logging.basicConfig(level=logging.INFO)
-    api_runner = await start_admin_http_api()\n    monitor_task = asyncio.create_task(server_monitor())
+    api_runner = await start_admin_http_api()
+    monitor_task = asyncio.create_task(server_monitor())
     concerts_task = asyncio.create_task(concerts_monitor())
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         monitor_task.cancel()
         concerts_task.cancel()
-        await asyncio.gather(monitor_task, concerts_task, return_exceptions=True)\n        if api_runner:\n            await api_runner.cleanup()
+        await asyncio.gather(monitor_task, concerts_task, return_exceptions=True)
+        if api_runner:\n            await api_runner.cleanup()
 
 
 if __name__ == "__main__":
