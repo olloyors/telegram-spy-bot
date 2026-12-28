@@ -4533,10 +4533,12 @@ async def admin_api_overview(request):
         "SELECT COUNT(*) FROM user_profiles WHERE started=1 AND last_active_at>=?",
         (now - 86400,),
     ).fetchone()[0]
-    downloads = db.execute("SELECT COUNT(*) FROM download_history WHERE success=1").fetchone()[0]
+    # user_usage is the durable aggregate updated by every successful download handler.
+    # download_history is retained for detailed recent records and may be incomplete for legacy data.
+    downloads = db.execute("SELECT COALESCE(SUM(downloads),0) FROM user_usage").fetchone()[0]
     today = time.strftime("%Y-%m-%d", time.gmtime())
     downloads_today = db.execute(
-        "SELECT COUNT(*) FROM download_history WHERE success=1 AND date(created_at,'unixepoch')=?",
+        "SELECT COALESCE(SUM(downloads),0) FROM user_usage WHERE day=?",
         (today,),
     ).fetchone()[0]
     services = [
@@ -4576,7 +4578,7 @@ async def admin_api_users(request):
                    COALESCE(l.plan,'Unlimited'),COALESCE(l.daily_limit,-1),
                    COALESCE(l.blocked,0),l.subscription_until,
                    COALESCE((SELECT SUM(downloads) FROM user_usage u WHERE u.user_id=p.user_id),0),
-                   COALESCE((SELECT COUNT(*) FROM download_history h WHERE h.user_id=p.user_id AND h.success=1),0)
+                   COALESCE((SELECT SUM(u.downloads) FROM user_usage u WHERE u.user_id=p.user_id),0)
             FROM user_profiles p LEFT JOIN user_limits l ON l.user_id=p.user_id
             {where} ORDER BY p.last_active_at DESC LIMIT ? OFFSET ?""",
         [*params, limit, offset],
