@@ -51,6 +51,7 @@ import time
 import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 import secrets
+import urllib.parse
 
 import aiohttp
 from aiohttp import web
@@ -69,6 +70,8 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    MenuButtonWebApp,
+    WebAppInfo,
 )
 from yt_dlp import YoutubeDL
 
