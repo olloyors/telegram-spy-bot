@@ -4395,7 +4395,14 @@ async def _fetch_moscow_concerts() -> list[dict] | None:
     }
     timeout = aiohttp.ClientTimeout(total=25, connect=10)
     try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with aiohttp.ClientSession(
+            timeout=timeout,
+            headers={
+                "User-Agent": "Mozilla/5.0 (compatible; YashirinBot/1.0; +https://t.me/Yash1rin_bot)",
+                "Accept": "application/json,text/plain,*/*",
+                "Referer": "https://kudago.com/",
+            },
+        ) as session:
             async with session.get(KUDAGO_API_URL, params=params) as response:
                 response.raise_for_status()
                 payload = await response.json(content_type=None)
