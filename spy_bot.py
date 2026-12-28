@@ -35,6 +35,8 @@ YouTube Shorts, Pinterest, Threads, Twitter/X или VK, бот скачивае
 """
 import asyncio
 import html
+import hashlib
+import hmac
 import logging
 import csv
 import difflib
@@ -4494,6 +4496,26 @@ async def admin_api_auth(request, handler):
     supplied = request.headers.get("X-Admin-Service-Token", "")
     if not ADMIN_API_SECRET or not secrets.compare_digest(supplied, ADMIN_API_SECRET):
         return web.json_response({"detail": "Unauthorized"}, status=401)
+    init_data = request.headers.get("X-Telegram-Init-Data", "")
+    try:
+        parsed = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
+        auth_date = int(parsed.get("auth_date", "0"))
+        if not init_data or time.time() - auth_date > 86400 or auth_date > time.time() + 60:
+            raise ValueError("Expired Telegram initData")
+        secret_key = hmac.new(b"WebAppData", TOKEN.encode(), hashlib.sha256).digest()
+        check_string = "\\n".join(f"{k}={v}" for k, v in sorted(parsed.items()) if k != "hash")
+        expected = hmac.new(secret_key, check_string.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, parsed.get("hash", "")):
+            raise ValueError("Invalid Telegram initData")
+        telegram_user = json.loads(parsed.get("user", "{}"))
+        admin_id = int(telegram_user.get("id", 0))
+        if not admin_id or not is_admin(admin_id):
+            raise PermissionError("Admin access required")
+        request["admin_user_id"] = admin_id
+    except PermissionError:
+        return web.json_response({"detail": "Admin access required"}, status=403)
+    except Exception:
+        return web.json_response({"detail": "Invalid Telegram initData"}, status=401)
     return await handler(request)
 
 
