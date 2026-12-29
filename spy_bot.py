@@ -4734,6 +4734,22 @@ async def main():
             logging.info("Telegram bot menu button updated to Yashirin admin panel")
         except Exception as exc:
             logging.warning("Could not update Telegram menu button: %s", clean_error(exc))
+
+    # Give the configured owner a private menu button for the isolated game preview.
+    # This runs before polling and does not change the menu for other users.
+    if OWNER_ID and GAMES_TEST_URL:
+        try:
+            await bot.set_chat_menu_button(
+                chat_id=OWNER_ID,
+                menu_button=MenuButtonWebApp(
+                    text="Yashirin Games",
+                    web_app=WebAppInfo(url=GAMES_TEST_URL),
+                ),
+            )
+            logging.info("Owner-only Yashirin Games test menu button updated")
+        except Exception as exc:
+            logging.warning("Could not update owner game menu button: %s", clean_error(exc))
+
     logging.basicConfig(level=logging.INFO)
     api_runner = await start_admin_http_api()
     monitor_task = asyncio.create_task(server_monitor())
