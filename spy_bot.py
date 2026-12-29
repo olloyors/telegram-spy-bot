@@ -4721,34 +4721,33 @@ async def start_admin_http_api():
 
 
 async def main():
-    # Keep the existing admin menu unchanged; game preview is owner-only via /games.
+    # Regular users get only the game in their Telegram menu.
     panel_url = os.getenv("ADMIN_PANEL_URL", "").strip()
-    if panel_url:
+    if GAMES_TEST_URL:
         try:
             await bot.set_chat_menu_button(
                 menu_button=MenuButtonWebApp(
-                    text="Админ-панель",
-                    web_app=WebAppInfo(url=panel_url),
+                    text="Играть",
+                    web_app=WebAppInfo(url=GAMES_TEST_URL),
                 )
             )
-            logging.info("Telegram bot menu button updated to Yashirin admin panel")
+            logging.info("Telegram menu button updated to Yashirin Games for users")
         except Exception as exc:
-            logging.warning("Could not update Telegram menu button: %s", clean_error(exc))
+            logging.warning("Could not update user game menu button: %s", clean_error(exc))
 
-    # Give the configured owner a private menu button for the isolated game preview.
-    # This runs before polling and does not change the menu for other users.
-    if OWNER_ID and GAMES_TEST_URL:
+    # The owner gets the admin console instead; the console itself has a shortcut to the game.
+    if OWNER_ID and panel_url:
         try:
             await bot.set_chat_menu_button(
                 chat_id=OWNER_ID,
                 menu_button=MenuButtonWebApp(
-                    text="Yashirin Games",
-                    web_app=WebAppInfo(url=GAMES_TEST_URL),
+                    text="Админ-панель",
+                    web_app=WebAppInfo(url=panel_url),
                 ),
             )
-            logging.info("Owner-only Yashirin Games test menu button updated")
+            logging.info("Owner-only admin menu button updated")
         except Exception as exc:
-            logging.warning("Could not update owner game menu button: %s", clean_error(exc))
+            logging.warning("Could not update owner admin menu button: %s", clean_error(exc))
 
     logging.basicConfig(level=logging.INFO)
     api_runner = await start_admin_http_api()
