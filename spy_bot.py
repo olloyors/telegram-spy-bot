@@ -4701,15 +4701,19 @@ async def start_admin_http_api():
 async def main():
     # Keep the Telegram bot menu button pointed at the Yashirin admin Mini App.
     panel_url = os.getenv("ADMIN_PANEL_URL", "").strip()
+    # The global menu opens the public game center; admins enter /admin
+    # from the authenticated Games profile. Accept older values ending in /admin.
+    if panel_url.endswith("/admin"):
+        panel_url = panel_url[:-6].rstrip("/")
     if panel_url:
         try:
             await bot.set_chat_menu_button(
                 menu_button=MenuButtonWebApp(
-                    text="Админ-панель",
+                    text="Yashirin Games",
                     web_app=WebAppInfo(url=panel_url),
                 )
             )
-            logging.info("Telegram bot menu button updated to Yashirin admin panel")
+            logging.info("Telegram bot menu button updated to Yashirin Games")
         except Exception as exc:
             logging.warning("Could not update Telegram menu button: %s", clean_error(exc))
     logging.basicConfig(level=logging.INFO)
