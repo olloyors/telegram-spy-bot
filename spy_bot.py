@@ -480,6 +480,7 @@ TOKEN = os.environ["BOT_TOKEN"]
 # Telegram ID, даже если бота подключат с другого аккаунта. Если не задан —
 # работает прежняя проверка (любой, кто подключил бота через business-режим).
 OWNER_ID = int(os.environ["OWNER_ID"]) if os.environ.get("OWNER_ID") else None
+GAMES_TEST_URL = os.getenv("GAMES_TEST_URL", "").strip()
 LOCAL_API_URL = os.getenv("TELEGRAM_LOCAL_API_URL")
 if LOCAL_API_URL:
     local_api = TelegramAPIServer.from_base(LOCAL_API_URL, is_local=True)
@@ -1764,6 +1765,27 @@ async def on_panel(m: Message):
             parse_mode="HTML",
             reply_markup=user_panel_keyboard(),
         )
+
+
+@dp.message(Command("games"))
+async def on_games_test(m: Message):
+    # The preview Mini App is exposed only to the configured bot owner.
+    if not is_owner(m.from_user.id):
+        await m.answer("Тестовая версия Yashirin Games доступна только владельцу бота.")
+        return
+    if not GAMES_TEST_URL:
+        await m.answer("Тестовая игра ещё не настроена. Обратитесь к администратору.")
+        return
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="🎮 Открыть Yashirin Games",
+            web_app=WebAppInfo(url=GAMES_TEST_URL),
+        )
+    ]])
+    await m.answer(
+        "Тестовая версия Yashirin Games. Открой игру кнопкой ниже.",
+        reply_markup=keyboard,
+    )
 
 
 _pending_admin_add: set[int] = set()
@@ -4699,7 +4721,7 @@ async def start_admin_http_api():
 
 
 async def main():
-    # Keep the Telegram bot menu button pointed at the Yashirin admin Mini App.
+    # Keep the existing admin menu unchanged; game preview is owner-only via /games.
     panel_url = os.getenv("ADMIN_PANEL_URL", "").strip()
     if panel_url:
         try:
